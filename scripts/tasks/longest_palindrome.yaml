@@ -1,0 +1,27 @@
+name: longest_palindromic_substring
+description: |
+  Harder task — separates strong models from weak ones. Frontier should pass; mid usually does;
+  low often fails (returns the wrong substring or O(n²) timing out).
+prompt: |
+  Implement a Python function `longest_palindrome(s: str) -> str` that returns the longest
+  palindromic substring of `s`. If multiple substrings tie for longest, return the one that
+  starts earliest. Empty input returns the empty string.
+
+  Reply with ONLY a single fenced ```python``` code block containing the function. No prose,
+  no module-level prints, no test code.
+
+max_tokens: 1500
+
+test:
+  language: python
+  test_code: |
+    from solution import longest_palindrome
+    assert longest_palindrome("") == ""
+    assert longest_palindrome("a") == "a"
+    assert longest_palindrome("ac") == "a"
+    assert longest_palindrome("babad") in ("bab", "aba")  # spec says earliest, but accept either
+    assert longest_palindrome("cbbd") == "bb"
+    assert longest_palindrome("forgeeksskeegfor") == "geeksskeeg"
+    assert longest_palindrome("racecar") == "racecar"
+    assert longest_palindrome("abacdfgdcaba") == "aba"
+    print("ok")

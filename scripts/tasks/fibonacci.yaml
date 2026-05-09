@@ -1,0 +1,24 @@
+name: fibonacci_memo
+description: |
+  Easy task — every tier should pass. Establishes a baseline that the harness wiring works.
+prompt: |
+  Implement a Python function `fib(n)` that returns the n-th Fibonacci number (0-indexed:
+  fib(0)=0, fib(1)=1, fib(2)=1, fib(3)=2, ...). The function MUST be efficient: it must
+  return fib(40) in well under a second.
+
+  Reply with ONLY a single fenced ```python``` code block containing the function. No prose,
+  no module-level prints, no test code.
+
+max_tokens: 800
+
+test:
+  language: python
+  test_code: |
+    from solution import fib
+    assert fib(0) == 0
+    assert fib(1) == 1
+    assert fib(2) == 1
+    assert fib(10) == 55
+    assert fib(20) == 6765
+    assert fib(40) == 102334155
+    print("ok")

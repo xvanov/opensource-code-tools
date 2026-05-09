@@ -24,9 +24,10 @@ import httpx
 from fastapi import Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
-from .adapters.anthropic import AnthropicPassthrough
+from .adapters.anthropic import AnthropicPassthrough, filter_response_headers
 from .adapters.openrouter import OpenRouterAdapter, OpenRouterError
 from .classifier import Classifier, Verdict
+from .sse import UsageTap
 from .telemetry import record_call
 from .tools.schema_translate import (
     anthropic_request_to_openai,
@@ -82,11 +83,23 @@ class Dispatcher:
             verdict.signals,
         )
 
+        # Per-request escalation cap override. ``X-Tier-Max-Escalations: 0`` pins the call to
+        # the initial tier — the bake-off uses this to lock its pure_oss / mid_only / low_only
+        # regimes against fallbacks that would otherwise mask weak-tier failures.
+        max_escalations = self.max_escalations
+        override = _header(request.headers, "x-tier-max-escalations")
+        if override is not None:
+            try:
+                max_escalations = max(0, int(override))
+            except ValueError:
+                pass
+
         return await self._execute_with_escalation(
             request=request,
             req_json=req_json,
             body_bytes=body_bytes,
             initial_verdict=verdict,
+            max_escalations=max_escalations,
         )
 
     # ───────────── escalation loop ─────────────
@@ -98,10 +111,12 @@ class Dispatcher:
         req_json: dict[str, Any],
         body_bytes: bytes,
         initial_verdict: Verdict,
+        max_escalations: int | None = None,
     ) -> Response:
         tier_order = ["low", "mid", "frontier"]
         tier = initial_verdict.tier
         escalations = 0
+        cap = self.max_escalations if max_escalations is None else max_escalations
         is_stream = bool(req_json.get("stream"))
 
         while True:
@@ -117,7 +132,7 @@ class Dispatcher:
                 )
             except _RECOVERABLE_ERRORS as exc:
                 log.warning("tier=%s call failed: %s", tier, exc)
-                if escalations >= self.max_escalations:
+                if escalations >= cap:
                     raise
                 tier = _next_tier_up(tier_order, tier)
                 escalations += 1
@@ -130,7 +145,7 @@ class Dispatcher:
             # OSS path returns a buffered Anthropic message dict.
             anthropic_msg, openai_resp = result
             check = quality_check_anthropic_message(anthropic_msg, request_tools=req_json.get("tools"))
-            if not check.ok and escalations < self.max_escalations:
+            if not check.ok and escalations < cap:
                 log.info(
                     "tier=%s quality check failed: %s — escalating",
                     tier,
@@ -165,10 +180,13 @@ class Dispatcher:
         gates before deciding whether to render or escalate.
         """
         if tier_cfg.provider == "anthropic":
-            with record_call(tier=tier_cfg.name, model=tier_cfg.model) as rec:
-                rec.streamed = is_stream
-                rec.escalations = escalations
-                return await self.anthropic.forward(request, "/v1/messages", body_bytes)
+            return await self._call_frontier(
+                tier_cfg=tier_cfg,
+                request=request,
+                body_bytes=body_bytes,
+                is_stream=is_stream,
+                escalations=escalations,
+            )
 
         if tier_cfg.provider == "openrouter":
             if not self.openrouter:
@@ -192,6 +210,84 @@ class Dispatcher:
             return anthropic_msg, openai_resp
 
         raise RuntimeError(f"unknown provider: {tier_cfg.provider}")
+
+    async def _call_frontier(
+        self,
+        *,
+        tier_cfg: TierConfig,
+        request: Request,
+        body_bytes: bytes,
+        is_stream: bool,
+        escalations: int,
+    ) -> Response:
+        """Frontier passthrough that *also* taps tokens out of the response for telemetry.
+
+        For buffered responses we parse the JSON body before constructing the FastAPI response.
+        For streaming responses we feed each chunk through an SSE parser that updates the
+        usage tap as ``message_start`` and ``message_delta`` events arrive — telemetry is
+        eventually consistent (final tokens land when the stream finishes), the client still
+        sees bytes in real time.
+        """
+        rec_cm = record_call(tier=tier_cfg.name, model=tier_cfg.model)
+        rec = rec_cm.__enter__()
+        rec.streamed = is_stream
+        rec.escalations = escalations
+
+        try:
+            if is_stream:
+                tap = UsageTap()
+
+                def _on_event(ev):
+                    tap.update(ev)
+                    rec.input_tokens = tap.input_tokens
+                    rec.output_tokens = tap.output_tokens
+
+                response = await self.anthropic.forward_stream(
+                    request, "/v1/messages", body_bytes, on_event=_on_event
+                )
+                # Wrap the StreamingResponse iterator so we close the record after the stream
+                # finishes — only then do we have final token counts.
+                original = response.body_iterator
+
+                async def closing_iter():
+                    try:
+                        async for chunk in original:
+                            yield chunk
+                    finally:
+                        rec_cm.__exit__(None, None, None)
+
+                response.body_iterator = closing_iter()
+                # Add tier observability headers.
+                response.headers["x-tier"] = tier_cfg.name
+                response.headers["x-tier-model"] = tier_cfg.model
+                response.headers["x-tier-escalations"] = str(escalations)
+                return response
+
+            body_bytes_resp, status, upstream_headers = await self.anthropic.forward_buffered(
+                request, "/v1/messages", body_bytes
+            )
+            try:
+                payload = json.loads(body_bytes_resp)
+                usage = payload.get("usage", {}) or {}
+                rec.input_tokens = int(usage.get("input_tokens", 0) or 0)
+                rec.output_tokens = int(usage.get("output_tokens", 0) or 0)
+            except (json.JSONDecodeError, ValueError, TypeError):
+                pass
+            rec_cm.__exit__(None, None, None)
+
+            headers = filter_response_headers(upstream_headers)
+            headers["x-tier"] = tier_cfg.name
+            headers["x-tier-model"] = tier_cfg.model
+            headers["x-tier-escalations"] = str(escalations)
+            return Response(
+                content=body_bytes_resp,
+                status_code=status,
+                headers=headers,
+                media_type=upstream_headers.get("content-type"),
+            )
+        except Exception:
+            rec_cm.__exit__(*_sys_exc_info())
+            raise
 
     # ───────────── tier-specific request shaping ─────────────
 
@@ -256,6 +352,22 @@ def _next_tier_up(order: list[str], current: str) -> str:
     except ValueError:
         return "frontier"
     return order[min(idx + 1, len(order) - 1)]
+
+
+def _header(headers, name: str) -> str | None:
+    """Case-insensitive header lookup against either a dict or Starlette Headers object."""
+    target = name.lower()
+    items = headers.items() if hasattr(headers, "items") else headers
+    for k, v in items:
+        if k.lower() == target:
+            return v
+    return None
+
+
+def _sys_exc_info():
+    import sys
+
+    return sys.exc_info()
 
 
 _RECOVERABLE_ERRORS: tuple[type[BaseException], ...] = (

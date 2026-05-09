@@ -1,0 +1,33 @@
+[Unit]
+Description=tier — hierarchical model router proxy
+Documentation=file:///home/k/tier/README.md
+# We don't depend on network-online.target because we still want the proxy up
+# during transient network blips — outgoing calls handle their own retries.
+After=default.target
+
+[Service]
+Type=simple
+
+# WorkingDirectory and ExecStart are templated by `tier install-service` so this file
+# stays portable. The installer rewrites the placeholders.
+WorkingDirectory=__TIER_DIR__
+ExecStart=__UV_PATH__ run tier serve
+Environment=PATH=__PATH__
+Environment=PYTHONUNBUFFERED=1
+
+# Restart on crash, but don't loop wildly if something is fundamentally broken.
+Restart=on-failure
+RestartSec=3
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+# Reasonable resource limits. Bump if real workloads need more.
+LimitNOFILE=8192
+
+# Logs go to journalctl; view with: journalctl --user -u tier -f
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=tier
+
+[Install]
+WantedBy=default.target

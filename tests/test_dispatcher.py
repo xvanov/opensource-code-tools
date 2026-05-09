@@ -243,6 +243,72 @@ def test_quality_failure_triggers_escalation(client: TestClient) -> None:
 
 
 @respx.mock
+def test_x_tier_max_escalations_zero_disables_fallback(client: TestClient) -> None:
+    """With X-Tier-Max-Escalations: 0, an OSS quality failure must NOT escalate to frontier."""
+    or_route = respx.post("https://openrouter.ai/api/v1/chat/completions").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "model": "qwen/qwen3-coder",
+                "choices": [{"message": {"role": "assistant", "content": ""}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 0},
+            },
+        )
+    )
+    front = respx.post("https://upstream.test/v1/messages").mock(
+        return_value=httpx.Response(200, json={"id": "should_not_call"})
+    )
+    resp = client.post(
+        "/v1/messages",
+        json={
+            "model": "claude-opus-4-7",
+            "max_tokens": 32,
+            "messages": [{"role": "user", "content": "implement add"}],
+        },
+        headers={"x-tier": "mid", "x-tier-max-escalations": "0"},
+    )
+    # OSS responded with empty content (quality failure). Without escalation it gets returned.
+    assert resp.status_code == 200
+    assert or_route.called
+    assert not front.called  # frontier MUST NOT be called when escalation cap is 0
+    body = resp.json()
+    assert body.get("content") == []  # the empty content surfaced as-is
+    assert resp.headers["x-tier"] == "mid"
+
+
+@respx.mock
+def test_frontier_buffered_response_records_tokens(client: TestClient) -> None:
+    """Buffered frontier passthrough must parse usage out of the response body for telemetry."""
+    respx.post("https://upstream.test/v1/messages").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "msg_x",
+                "type": "message",
+                "model": "claude-opus-4-7",
+                "content": [{"type": "text", "text": "ok"}],
+                "usage": {"input_tokens": 91, "output_tokens": 4},
+            },
+        )
+    )
+    resp = client.post(
+        "/v1/messages",
+        json={
+            "model": "claude-opus-4-7",
+            "max_tokens": 8,
+            "messages": [{"role": "user", "content": "plan a migration"}],
+        },
+    )
+    assert resp.status_code == 200
+    assert resp.headers["x-tier"] == "frontier"
+    # Tokens should be reflected in /stats since the dispatcher tapped the response.
+    stats = client.get("/stats").json()
+    front_row = next(r for r in stats["by_tier"] if r["tier"] == "frontier")
+    assert front_row["in_tok"] == 91
+    assert front_row["out_tok"] == 4
+
+
+@respx.mock
 def test_x_tier_header_forces_low(client: TestClient) -> None:
     or_route = respx.post("https://openrouter.ai/api/v1/chat/completions").mock(
         return_value=httpx.Response(

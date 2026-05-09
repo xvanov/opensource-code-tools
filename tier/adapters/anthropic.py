@@ -1,27 +1,34 @@
 """Anthropic frontier-tier adapter.
 
-In Phase 0 this is a transparent passthrough: requests forwarded to api.anthropic.com (modulo
-hop-by-hop headers and auth resolution), including SSE streaming. Phase 1+ keeps the same
-interface but the dispatcher may pick a different adapter based on the classifier verdict.
+The forward path is split in two so the dispatcher can tap usage info for telemetry without
+losing streaming responsiveness:
 
-Auth resolution is delegated to ``tier.auth.apply_frontier_auth`` so the adapter can be reused
-under all three frontier-auth modes (oauth_local / api_key / relay).
+  * ``forward_buffered`` — for non-streaming requests; returns ``(body_bytes, status, headers)``
+    so the dispatcher can parse ``usage.input_tokens`` / ``usage.output_tokens`` out of the JSON
+    body before constructing the FastAPI response.
+
+  * ``forward_stream`` — for streaming requests; relays SSE bytes to the client and *also*
+    feeds them to a ``UsageTap`` so we record tokens as ``message_start`` and ``message_delta``
+    events fly past. No buffering of the full response — the client still sees tokens in real
+    time.
+
+Auth resolution (oauth_local / api_key / relay) is delegated to ``tier.auth``.
 """
 from __future__ import annotations
 
 import logging
 from pathlib import Path
-from typing import AsyncIterator
+from typing import AsyncIterator, Callable
 
 import httpx
 from fastapi import Request
-from fastapi.responses import Response, StreamingResponse
+from fastapi.responses import StreamingResponse
 
 from ..auth import apply_frontier_auth
+from ..sse import SSEEvent, SSETapParser
 
 log = logging.getLogger("tier.adapters.anthropic")
 
-# Headers that must NOT be forwarded upstream — they'd corrupt the request.
 _HOP_BY_HOP = {
     "host",
     "content-length",
@@ -33,10 +40,8 @@ _HOP_BY_HOP = {
     "te",
     "trailers",
     "upgrade",
-    "accept-encoding",  # let httpx decide
+    "accept-encoding",
 }
-
-# Response headers we strip before relaying to the client.
 _STRIP_RESPONSE_HEADERS = {
     "content-encoding",
     "transfer-encoding",
@@ -49,13 +54,16 @@ def _filter_request_headers(headers: dict[str, str]) -> dict[str, str]:
     return {k: v for k, v in headers.items() if k.lower() not in _HOP_BY_HOP}
 
 
-def _filter_response_headers(headers: httpx.Headers) -> dict[str, str]:
-    return {k: v for k, v in headers.items() if k.lower() not in _STRIP_RESPONSE_HEADERS}
+def filter_response_headers(headers: httpx.Headers | dict[str, str]) -> dict[str, str]:
+    items = headers.items() if hasattr(headers, "items") else headers
+    return {k: v for k, v in items if k.lower() not in _STRIP_RESPONSE_HEADERS}
+
+
+def is_streaming_body(body: bytes) -> bool:
+    return b'"stream":true' in body or b'"stream": true' in body
 
 
 class AnthropicPassthrough:
-    """Anthropic API passthrough used by the Phase 0 server."""
-
     def __init__(
         self,
         *,
@@ -77,44 +85,64 @@ class AnthropicPassthrough:
     async def aclose(self) -> None:
         await self._client.aclose()
 
-    async def forward(self, request: Request, path: str, body: bytes) -> Response:
-        """Forward an arbitrary request and return either a buffered or streaming response."""
-        upstream_headers = apply_frontier_auth(
+    def _resolve_headers(self, request: Request) -> dict[str, str]:
+        return apply_frontier_auth(
             _filter_request_headers(dict(request.headers)),
             mode=self._auth_mode,
             credentials_path=self._credentials_path,
             api_key=self._api_key,
         )
-        is_stream = b'"stream":true' in body or b'"stream": true' in body
 
-        if is_stream:
-            return await self._forward_stream(request.method, path, upstream_headers, body)
-        return await self._forward_buffered(request.method, path, upstream_headers, body)
+    async def forward_buffered(
+        self, request: Request, path: str, body: bytes
+    ) -> tuple[bytes, int, dict[str, str]]:
+        headers = self._resolve_headers(request)
+        upstream = await self._client.request(request.method, path, headers=headers, content=body)
+        return upstream.content, upstream.status_code, dict(upstream.headers)
 
-    async def _forward_buffered(
-        self, method: str, path: str, headers: dict[str, str], body: bytes
-    ) -> Response:
-        upstream = await self._client.request(method, path, headers=headers, content=body)
-        return Response(
-            content=upstream.content,
-            status_code=upstream.status_code,
-            headers=_filter_response_headers(upstream.headers),
-            media_type=upstream.headers.get("content-type"),
-        )
-
-    async def _forward_stream(
-        self, method: str, path: str, headers: dict[str, str], body: bytes
+    async def forward_stream(
+        self,
+        request: Request,
+        path: str,
+        body: bytes,
+        *,
+        on_event: Callable[[SSEEvent], None] | None = None,
     ) -> StreamingResponse:
+        headers = self._resolve_headers(request)
+
         async def iterator() -> AsyncIterator[bytes]:
+            parser = SSETapParser() if on_event else None
             async with self._client.stream(
-                method, path, headers=headers, content=body
+                request.method, path, headers=headers, content=body
             ) as upstream:
                 async for chunk in upstream.aiter_raw():
-                    if chunk:
-                        yield chunk
+                    if not chunk:
+                        continue
+                    if parser is not None:
+                        for ev in parser.feed(chunk):
+                            try:
+                                on_event(ev)  # type: ignore[misc]
+                            except Exception:  # noqa: BLE001 — telemetry must not break streaming
+                                log.exception("on_event callback raised — ignoring")
+                    yield chunk
 
         return StreamingResponse(
             iterator(),
             media_type="text/event-stream",
             headers={"cache-control": "no-cache", "x-accel-buffering": "no"},
+        )
+
+    async def forward(self, request: Request, path: str, body: bytes):
+        """Convenience method preserved for endpoints that don't need telemetry tapping
+        (e.g. /v1/messages/count_tokens, /v1/* catch-all)."""
+        from fastapi.responses import Response
+
+        if is_streaming_body(body):
+            return await self.forward_stream(request, path, body)
+        body_bytes, status, headers = await self.forward_buffered(request, path, body)
+        return Response(
+            content=body_bytes,
+            status_code=status,
+            headers=filter_response_headers(headers),
+            media_type=headers.get("content-type"),
         )

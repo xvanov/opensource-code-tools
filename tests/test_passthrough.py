@@ -50,7 +50,11 @@ def test_messages_passthrough_buffered(client: TestClient) -> None:
     response = client.post(
         "/v1/messages",
         json=body,
-        headers={"x-api-key": "sk-ant-fake", "anthropic-version": "2023-06-01"},
+        headers={
+            "x-api-key": "sk-ant-fake",
+            "anthropic-version": "2023-06-01",
+            "x-tier": "frontier",  # bypass classifier — these tests cover the adapter, not routing
+        },
     )
 
     assert response.status_code == 200
@@ -104,7 +108,7 @@ def test_streaming_relayed_as_sse(client: TestClient) -> None:
             "stream": True,
             "messages": [{"role": "user", "content": "hi"}],
         },
-        headers={"x-api-key": "sk-ant-fake"},
+        headers={"x-api-key": "sk-ant-fake", "x-tier": "frontier"},
     ) as response:
         assert response.status_code == 200
         chunks = b"".join(response.iter_bytes())

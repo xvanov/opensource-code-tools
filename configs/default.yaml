@@ -11,16 +11,23 @@ tiers:
     tools: full
   mid:
     provider: openrouter
-    model: qwen/qwen-2.5-coder-32b-instruct
-    max_input_tokens: 128000
+    # qwen3-coder is tool-capable on every OpenRouter provider that hosts it; ~$0.22/M input
+    # tokens and 262K context. Drop-in replacement candidates: qwen/qwen3-coder-30b-a3b-instruct
+    # (cheaper at $0.07/M, 160K ctx) or deepseek/deepseek-chat-v3-0324 ($0.20/M, 164K ctx).
+    model: qwen/qwen3-coder
+    max_input_tokens: 200000
     tools: full
     temperature: 0.0
     enforce_json_mode: true
   low:
     provider: openrouter
-    model: qwen/qwen-2.5-coder-7b-instruct
-    max_input_tokens: 32000
-    tools: read_only       # Read, Grep, Glob only; classifier auto-promotes if write tools requested.
+    # qwen3-8b: ~$0.05/M, 41K ctx, reliably tool-capable on the Alibaba provider. We tried
+    # qwen/qwen-2.5-7b-instruct ($0.04/M) but its only OpenRouter provider (AtlasCloud) returns
+    # 400 on every tools-bearing request. Read, Grep, Glob only; classifier auto-promotes when
+    # write tools are requested.
+    model: qwen/qwen3-8b
+    max_input_tokens: 30000
+    tools: read_only
     temperature: 0.0
     enforce_json_mode: true
 

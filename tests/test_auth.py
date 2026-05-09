@@ -143,7 +143,10 @@ def test_server_oauth_mode_injects_bearer(oauth_creds_file: Path) -> None:
         client.post(
             "/v1/messages",
             json={"model": "claude-opus-4-7", "max_tokens": 16, "messages": []},
-            headers={"x-api-key": "client-supplied-should-be-stripped"},
+            headers={
+                "x-api-key": "client-supplied-should-be-stripped",
+                "x-tier": "frontier",
+            },
         )
     assert route.called
     sent = route.calls.last.request
@@ -166,7 +169,10 @@ def test_server_api_key_mode_injects_xapikey() -> None:
         client.post(
             "/v1/messages",
             json={"model": "claude-opus-4-7", "max_tokens": 16, "messages": []},
-            headers={"Authorization": "Bearer client-bearer-should-be-stripped"},
+            headers={
+                "Authorization": "Bearer client-bearer-should-be-stripped",
+                "x-tier": "frontier",
+            },
         )
     sent = route.calls.last.request
     assert sent.headers.get("x-api-key") == "sk-ant-server"
@@ -186,7 +192,7 @@ def test_server_relay_mode_preserves_client_headers() -> None:
         client.post(
             "/v1/messages",
             json={"model": "claude-opus-4-7", "max_tokens": 16, "messages": []},
-            headers={"x-api-key": "client-key"},
+            headers={"x-api-key": "client-key", "x-tier": "frontier"},
         )
     sent = route.calls.last.request
     assert sent.headers.get("x-api-key") == "client-key"

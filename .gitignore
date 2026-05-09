@@ -9,6 +9,13 @@ __pycache__/
 .pytest_cache/
 *.sqlite
 *.sqlite3
+*.db
 .DS_Store
 dist/
 build/
+# tier runtime data
+data/
+logs/
+*.log
+.tier/
+captures/

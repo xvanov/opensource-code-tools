@@ -1,22 +1,40 @@
 """FastAPI app exposing the Anthropic Messages API surface.
 
-Phase 0: every request is forwarded unchanged to api.anthropic.com. This validates the wire
-contract end-to-end before we add classifier + dispatcher logic in Phase 1.
+Phase 1+: incoming /v1/messages requests are classified per-call and dispatched to one of three
+tiers. Frontier requests are forwarded to api.anthropic.com (subscription OAuth or REST API key).
+Mid/low requests are translated to OpenAI Chat Completions, sent to OpenRouter, and translated
+back into Anthropic message format. SSE streaming is synthesized from the buffered OSS response.
+
+Other endpoints (count_tokens, /v1/* catch-all) remain pure passthrough — we don't need to
+classify them and their semantics are Anthropic-specific.
 """
 from __future__ import annotations
 
 import logging
 from contextlib import asynccontextmanager
-from typing import AsyncIterator
+from pathlib import Path
+from typing import Any, AsyncIterator
 
+import yaml
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response
 
 from .adapters.anthropic import AnthropicPassthrough
+from .adapters.openrouter import OpenRouterAdapter
+from .classifier import Classifier
 from .config import Settings, load_settings
-from .telemetry import record_call
+from .dispatcher import Dispatcher, make_tiers_from_yaml
+from .telemetry import install_sink, uninstall_sink
 
 log = logging.getLogger("tier.server")
+
+
+def _load_config(path: Path) -> dict[str, Any]:
+    if not path.exists():
+        log.warning("tier config %s not found; using empty config", path)
+        return {}
+    with path.open() as f:
+        return yaml.safe_load(f) or {}
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -24,27 +42,70 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        passthrough = AnthropicPassthrough(
+        config = _load_config(settings.tier_config)
+        tiers = make_tiers_from_yaml(config)
+        if not tiers:
+            # Fallback so the server can still passthrough if the YAML is missing or empty.
+            from .dispatcher import TierConfig
+
+            tiers = {
+                "frontier": TierConfig(
+                    name="frontier", provider="anthropic", model="claude-opus-4-7"
+                ),
+            }
+            log.warning("no tiers in config; falling back to anthropic-only frontier")
+
+        anthropic = AnthropicPassthrough(
             base_url=settings.anthropic_base_url,
             auth_mode=settings.tier_frontier_auth,
             credentials_path=settings.claude_credentials_path,
             api_key=settings.anthropic_api_key,
         )
-        app.state.anthropic = passthrough
+
+        openrouter = None
+        if settings.openrouter_api_key:
+            openrouter = OpenRouterAdapter(api_key=settings.openrouter_api_key)
+
+        classifier = Classifier()
+
+        escalation = config.get("escalation", {}) or {}
+        dispatcher = Dispatcher(
+            anthropic=anthropic,
+            openrouter=openrouter,
+            classifier=classifier,
+            tiers=tiers,
+            max_escalations=int(escalation.get("max_hops", 2)),
+            same_tier_retries=int(escalation.get("retry_same_tier", 1)),
+        )
+
+        app.state.dispatcher = dispatcher
+        app.state.anthropic = anthropic  # used by /v1/* passthrough
+        app.state.openrouter = openrouter
         app.state.settings = settings
+        app.state.config = config
+
+        # Telemetry sink → SQLite at <cwd>/data/tier.sqlite (gitignored).
+        sink_path = Path("data") / "tier.sqlite"
+        app.state.sink = install_sink(sink_path)
+
         log.info(
-            "tier proxy ready upstream=%s frontier_auth=%s",
+            "tier proxy ready upstream=%s frontier_auth=%s tiers=%s openrouter=%s",
             settings.anthropic_base_url,
             settings.tier_frontier_auth,
+            sorted(tiers.keys()),
+            "yes" if openrouter else "no",
         )
         try:
             yield
         finally:
-            await passthrough.aclose()
+            await anthropic.aclose()
+            if openrouter:
+                await openrouter.aclose()
+            uninstall_sink()
 
     app = FastAPI(
         title="tier",
-        version="0.0.1",
+        version="0.1.0",
         description="Hierarchical model router proxy.",
         lifespan=lifespan,
     )
@@ -53,18 +114,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def healthz() -> dict[str, str]:
         return {"status": "ok"}
 
-    # --- Anthropic API surface ---
-    # We mount catch-alls under /v1/* to forward every endpoint the Anthropic SDK might hit
-    # (messages, count_tokens, models, etc.). Each endpoint we explicitly care about gets its
-    # own handler so we can layer in classification/dispatch later.
+    @app.get("/stats")
+    async def stats() -> dict[str, Any]:
+        return app.state.sink.summary()
 
     @app.post("/v1/messages")
     async def messages(request: Request) -> Response:
         body = await request.body()
-        with record_call(tier="frontier", model="passthrough") as rec:
-            rec.streamed = b'"stream":true' in body or b'"stream": true' in body
-            rec.input_tokens = len(body)  # placeholder until Phase 3 telemetry
-            return await app.state.anthropic.forward(request, "/v1/messages", body)
+        return await app.state.dispatcher.messages(request, body)
 
     @app.post("/v1/messages/count_tokens")
     async def count_tokens(request: Request) -> Response:

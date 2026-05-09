@@ -11,10 +11,16 @@ tiers:
     tools: full
   mid:
     provider: openrouter
-    # qwen3-coder is tool-capable on every OpenRouter provider that hosts it; ~$0.22/M input
-    # tokens and 262K context. Drop-in replacement candidates: qwen/qwen3-coder-30b-a3b-instruct
-    # (cheaper at $0.07/M, 160K ctx) or deepseek/deepseek-chat-v3-0324 ($0.20/M, 164K ctx).
-    model: qwen/qwen3-coder
+    # qwen3-coder-next: 80B MoE (3B active), specifically agent-tuned, 70.6% SWE-bench Verified
+    # and 44.3 SWE-Pro per the May 2026 leaderboard. $0.11/M input, $0.80/M output, 262K ctx.
+    # The previous model (qwen3-coder, non-Next) passed simple tool-use probes but loop-failed
+    # under Claude Code's full system prompt + 95-tool palette in the big bake-off (94% tool
+    # error rate, 62M input tokens before timeout). Next is the May 2026 successor.
+    # Fallbacks worth trying if Next regresses on a real workload:
+    #   deepseek/deepseek-v4-pro       — 1M ctx, $0.43/$0.87, top SWE-bench OSS overall
+    #   z-ai/glm-4.7-flash             — 202K ctx, $0.06/$0.40, GLM family
+    #   qwen/qwen3-coder               — original, the known-failing baseline (do not use)
+    model: qwen/qwen3-coder-next
     max_input_tokens: 200000
     tools: full
     temperature: 0.0

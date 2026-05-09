@@ -57,7 +57,11 @@ PRICING: dict[str, dict[str, float]] = {
     "claude-sonnet-4-6": {"in": 3.00, "out": 15.00, "cache_read": 0.30, "cache_write": 3.75},
     "claude-haiku-4-5-20251001": {"in": 0.80, "out": 4.00, "cache_read": 0.08, "cache_write": 1.00},
     "qwen/qwen3-coder": {"in": 0.22, "out": 0.88, "cache_read": 0.0, "cache_write": 0.0},
+    "qwen/qwen3-coder-next": {"in": 0.11, "out": 0.80, "cache_read": 0.0, "cache_write": 0.0},
     "qwen/qwen3-8b": {"in": 0.05, "out": 0.10, "cache_read": 0.0, "cache_write": 0.0},
+    "deepseek/deepseek-v4-pro": {"in": 0.43, "out": 0.87, "cache_read": 0.0, "cache_write": 0.0},
+    "deepseek/deepseek-v4-flash": {"in": 0.14, "out": 0.28, "cache_read": 0.0, "cache_write": 0.0},
+    "z-ai/glm-4.7-flash": {"in": 0.06, "out": 0.40, "cache_read": 0.0, "cache_write": 0.0},
 }
 
 CAVEMAN_SKILL = """\
@@ -243,6 +247,12 @@ def run_regime(
     rec.out_tokens = int(usage.get("output_tokens") or 0)
     rec.cache_read_tokens = int(usage.get("cache_read_input_tokens") or 0)
     rec.cache_write_tokens = int(usage.get("cache_creation_input_tokens") or 0)
+
+    # If claude -p didn't tag a model (e.g. OSS path produces an OpenRouter model id we don't
+    # see directly in claude's output), fall back to whatever model the proxy reported via its
+    # session log so pricing isn't silently zero.
+    if not rec.model:
+        rec.model = _infer_model_from_session(run_dir)
     rec.cost_usd = price_call(
         rec.model, rec.in_tokens, rec.out_tokens, rec.cache_read_tokens, rec.cache_write_tokens
     )
@@ -273,8 +283,31 @@ def price_call(model: str, in_tok: int, out_tok: int, cr_tok: int, cw_tok: int) 
 
 def summarize_artifacts(run_dir: Path) -> str:
     files = sorted(p.relative_to(run_dir) for p in run_dir.rglob("*") if p.is_file())
-    files = [f for f in files if not str(f).startswith((".git", "node_modules", "__pycache__"))]
+    files = [f for f in files if not any(seg in str(f) for seg in (".git/", "node_modules/", "__pycache__/", ".pyc"))]
     return f"{len(files)} files; top: " + ", ".join(str(f) for f in files[:8])
+
+
+def _infer_model_from_session(run_dir: Path) -> str:
+    """Read the most recent assistant message's model field from claude's session log."""
+    project_dir_name = "-" + str(run_dir).strip("/").replace("/", "-")
+    session_dir = Path.home() / ".claude" / "projects" / project_dir_name
+    if not session_dir.exists():
+        return ""
+    sessions = sorted(session_dir.glob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)
+    for path in sessions[:1]:
+        last_model = ""
+        for line in path.read_text().splitlines():
+            try:
+                d = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if d.get("type") == "assistant":
+                m = d.get("message", {}).get("model")
+                if m:
+                    last_model = m
+        if last_model:
+            return last_model
+    return ""
 
 
 # ───────────── docker compose smoke test ─────────────

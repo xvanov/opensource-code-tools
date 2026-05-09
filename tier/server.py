@@ -24,10 +24,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        passthrough = AnthropicPassthrough(base_url=settings.anthropic_base_url)
+        passthrough = AnthropicPassthrough(
+            base_url=settings.anthropic_base_url,
+            auth_mode=settings.tier_frontier_auth,
+            credentials_path=settings.claude_credentials_path,
+            api_key=settings.anthropic_api_key,
+        )
         app.state.anthropic = passthrough
         app.state.settings = settings
-        log.info("tier proxy ready upstream=%s", settings.anthropic_base_url)
+        log.info(
+            "tier proxy ready upstream=%s frontier_auth=%s",
+            settings.anthropic_base_url,
+            settings.tier_frontier_auth,
+        )
         try:
             yield
         finally:

@@ -20,7 +20,13 @@ from tier.server import create_app
 
 @pytest.fixture
 def client():
-    settings = Settings(anthropic_base_url="https://upstream.test")
+    # These tests exercise raw passthrough behavior (hop-by-hop stripping, SSE relay) and need
+    # the client's auth headers to reach the upstream untouched, so we pin to relay mode.
+    # Auth-mode-specific behavior is covered by tests/test_auth.py.
+    settings = Settings(
+        anthropic_base_url="https://upstream.test",
+        tier_frontier_auth="relay",
+    )
     app = create_app(settings=settings)
     with TestClient(app) as c:
         yield c

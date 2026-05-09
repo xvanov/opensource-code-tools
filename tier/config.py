@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Literal
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+FrontierAuthMode = Literal["oauth_local", "api_key", "relay"]
 
 
 class Settings(BaseSettings):
@@ -13,10 +16,19 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
+    # Provider credentials.
     anthropic_api_key: str | None = None
     openrouter_api_key: str | None = None
     anthropic_base_url: str = "https://api.anthropic.com"
 
+    # Frontier auth resolution.
+    #   oauth_local — read OAuth bearer from ~/.claude/.credentials.json (subscription)
+    #   api_key     — inject ANTHROPIC_API_KEY (REST API billing)
+    #   relay       — pass whatever auth the client sent through unchanged
+    tier_frontier_auth: FrontierAuthMode = "oauth_local"
+    claude_credentials_path: Path = Path.home() / ".claude" / ".credentials.json"
+
+    # Server bind.
     tier_host: str = "127.0.0.1"
     tier_port: int = 9000
     tier_config: Path = Path("configs/default.yaml")

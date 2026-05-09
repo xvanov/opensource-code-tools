@@ -1,0 +1,58 @@
+# tier — default routing configuration
+#
+# Phase 0: only the frontier tier is wired (passthrough to Anthropic).
+# Mid and low tiers are listed here so the schema is stable; they get exercised in Phase 1+.
+
+tiers:
+  frontier:
+    provider: anthropic
+    model: claude-opus-4-7
+    max_input_tokens: 1000000
+    tools: full
+  mid:
+    provider: openrouter
+    model: qwen/qwen-2.5-coder-32b-instruct
+    max_input_tokens: 128000
+    tools: full
+    temperature: 0.0
+    enforce_json_mode: true
+  low:
+    provider: openrouter
+    model: qwen/qwen-2.5-coder-7b-instruct
+    max_input_tokens: 32000
+    tools: read_only       # Read, Grep, Glob only; classifier auto-promotes if write tools requested.
+    temperature: 0.0
+    enforce_json_mode: true
+
+# Per-call classifier rules (Phase 1+). Evaluated in order; first match wins.
+# Phase 0 short-circuits to "frontier" regardless of these rules.
+rules:
+  # Explicit per-request override (header X-Tier or comment magic).
+  - when: { has_override: true }
+    tier: $override
+
+  # Sensitive paths always go frontier.
+  - when: { mentions_path_glob: ["**/security/**", "**/auth/**", "**/migrations/**"] }
+    tier: frontier
+
+  # Planning/review keywords.
+  - when: { keyword_any: ["plan", "design", "architect", "review", "audit", "decide"] }
+    tier: frontier
+
+  # Pure search/lookup with read-only tool list.
+  - when: { tools_subset_of: ["Read", "Grep", "Glob"], context_tokens_lt: 32000 }
+    tier: low
+
+  # Default: implementation-class work goes mid.
+  - when: { default: true }
+    tier: mid
+
+# Escalation policy.
+escalation:
+  retry_same_tier: 1     # one same-tier retry before bumping up
+  max_hops: 2            # max upward escalations per request
+  triggers:
+    - tool_call_parse_error
+    - hallucinated_tool_name
+    - structured_output_parse_error
+    - http_5xx

@@ -75,17 +75,32 @@ class Classifier:
         low_context_tokens: int = 32_000,
         sensitive_paths: tuple[str, ...] = SENSITIVE_PATH_FRAGMENTS,
         planning_keywords: tuple[str, ...] = PLANNING_KEYWORDS,
+        force_tier: str | None = None,
     ) -> None:
         self._long_context_tokens = long_context_tokens
         self._low_context_tokens = low_context_tokens
         self._sensitive_paths = sensitive_paths
         self._planning_keywords = planning_keywords
+        if force_tier and force_tier not in VALID_TIERS:
+            raise ValueError(
+                f"force_tier={force_tier!r} not in {VALID_TIERS}; check TIER_FORCE_TIER env"
+            )
+        self._force_tier = force_tier
 
     def classify(
         self, request: dict[str, Any], headers: dict[str, str] | None = None
     ) -> Verdict:
         headers = headers or {}
         signals: dict[str, Any] = {}
+
+        # 0. Server-level force override (TIER_FORCE_TIER). Used by bake-off harness to pin a
+        # proxy instance to one tier when the upstream client can't set X-Tier.
+        if self._force_tier:
+            return Verdict(
+                tier=self._force_tier,
+                reason="TIER_FORCE_TIER env override",
+                signals={"force": self._force_tier},
+            )
 
         # 1. Explicit override.
         override = _header(headers, "x-tier")

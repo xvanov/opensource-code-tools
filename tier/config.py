@@ -34,6 +34,11 @@ class Settings(BaseSettings):
     tier_config: Path = Path("configs/default.yaml")
     tier_log_level: str = "info"
 
+    # When set, the classifier ALWAYS returns this tier regardless of input. Used by the
+    # bake-off harness to pin a proxy instance to one tier (since the upstream client — Claude
+    # Code — can't set the X-Tier header itself). Valid values: "frontier", "mid", "low".
+    tier_force_tier: str | None = None
+
 
 def load_settings() -> Settings:
     return Settings()

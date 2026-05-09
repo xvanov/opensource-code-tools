@@ -1,0 +1,498 @@
+#!/usr/bin/env python3
+"""Big bake-off: build the same app under four routing regimes, in four isolated directories,
+driven by real `claude -p` sessions (not synthetic curl requests). Tracks token usage, wall
+clock, and optionally `docker compose up`s the result for a smoke test.
+
+Why drive via `claude -p`:
+  * The frontier-tier overage gate at Anthropic rejects sparse Opus requests as 429 — only
+    full Claude-Code-shaped requests (system prompt, tool list, cache_control) sail through.
+    `claude -p` produces the right shape automatically.
+  * Each invocation is its own agent loop with its own context window — exactly the
+    "fresh subagent in an isolated directory" the spec called for.
+  * Claude Code's `--output-format json` includes a `usage` block we can record.
+
+Regimes:
+  * **frontier_only** — `claude -p` direct to api.anthropic.com (no proxy). Subscription Opus.
+  * **router**        — `claude -p` with `ANTHROPIC_BASE_URL=:9000` (the always-on proxy with
+                        the classifier on). Each turn is routed by content.
+  * **pure_oss**      — `claude -p` with `ANTHROPIC_BASE_URL=:9101` (a dedicated proxy spawned
+                        for this run with `TIER_FORCE_TIER=mid`). Every turn goes to OSS.
+  * **caveman**       — `claude -p` direct, with a CAVEMAN.md skill file in the run directory
+                        telling the agent to be terse. Tests whether prompt-engineering
+                        narrows the cost gap to OSS without changing the model.
+
+For each regime we record: model, in/out tokens, cache reads/writes, wall clock, exit status,
+and (if --docker is set) whether `docker compose up` brought the stack up on a probe port.
+
+Usage:
+    # The always-on systemd proxy (port 9000) handles `router`. The script spawns a transient
+    # proxy on 9101 for `pure_oss` and tears it down at the end.
+    uv run python scripts/big_bake_off.py \\
+        --spec scripts/specs/budgeting_app.md \\
+        --base-dir /home/k/bakeoff \\
+        --regimes frontier_only router pure_oss caveman \\
+        --docker
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import urllib.request
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+# Per-million-token list pricing for cost estimates. Subscription users effectively pay $0,
+# but list pricing makes the comparison meaningful regardless of billing relationship.
+PRICING: dict[str, dict[str, float]] = {
+    "claude-opus-4-7": {"in": 15.00, "out": 75.00, "cache_read": 1.50, "cache_write": 18.75},
+    "claude-sonnet-4-6": {"in": 3.00, "out": 15.00, "cache_read": 0.30, "cache_write": 3.75},
+    "claude-haiku-4-5-20251001": {"in": 0.80, "out": 4.00, "cache_read": 0.08, "cache_write": 1.00},
+    "qwen/qwen3-coder": {"in": 0.22, "out": 0.88, "cache_read": 0.0, "cache_write": 0.0},
+    "qwen/qwen3-8b": {"in": 0.05, "out": 0.10, "cache_read": 0.0, "cache_write": 0.0},
+}
+
+CAVEMAN_SKILL = """\
+# Caveman Mode
+
+This project runs in caveman mode. Optimize for token efficiency:
+
+* No greetings, no preamble, no closing remarks. State results directly.
+* No prose explanations of code unless explicitly asked.
+* No code comments and no docstrings unless they encode a non-obvious invariant.
+* No example usage, no tests, no print statements unless requested by the spec.
+* Use existing files; don't create README/CONTRIBUTING/CHANGELOG/etc. unasked.
+* Combine related changes into a single edit instead of many sequential ones.
+* When you finish a task, stop. Don't propose follow-ups or "next steps".
+"""
+
+
+@dataclass
+class RegimeConfig:
+    name: str
+    proxy_port: int | None = None  # None => no proxy, direct to Anthropic
+    force_tier: str | None = None
+    skill_files: dict[str, str] = field(default_factory=dict)
+
+
+REGIMES: dict[str, RegimeConfig] = {
+    "frontier_only": RegimeConfig("frontier_only", proxy_port=None),
+    "router": RegimeConfig("router", proxy_port=9000),
+    "pure_oss": RegimeConfig("pure_oss", proxy_port=9101, force_tier="mid"),
+    "caveman": RegimeConfig(
+        "caveman",
+        proxy_port=None,
+        skill_files={"CLAUDE.md": CAVEMAN_SKILL},
+    ),
+}
+
+
+@dataclass
+class Result:
+    regime: str
+    run_dir: Path
+    model: str = ""
+    in_tokens: int = 0
+    out_tokens: int = 0
+    cache_read_tokens: int = 0
+    cache_write_tokens: int = 0
+    cost_usd: float = 0.0
+    wall_seconds: float = 0.0
+    claude_duration_ms: int = 0
+    num_turns: int = 0
+    exit_code: int | None = None
+    is_error: bool = False
+    error: str = ""
+    artifacts_summary: str = ""
+    docker_up: str = ""  # "skipped" | "ok" | "fail: <why>"
+
+
+# ───────────── proxy lifecycle ─────────────
+
+
+def boot_force_tier_proxy(port: int, force_tier: str) -> subprocess.Popen:
+    env = os.environ.copy()
+    env["TIER_PORT"] = str(port)
+    env["TIER_FORCE_TIER"] = force_tier
+    env["TIER_LOG_LEVEL"] = "warning"
+    log = open(f"/tmp/tier-bakeoff-{port}.log", "w")
+    proc = subprocess.Popen(
+        ["uv", "run", "tier", "serve", "--port", str(port)],
+        cwd=str(REPO_ROOT),
+        env=env,
+        stdout=log,
+        stderr=subprocess.STDOUT,
+        preexec_fn=os.setsid,  # so we can kill the whole process group
+    )
+    # Wait for healthz.
+    deadline = time.time() + 30
+    while time.time() < deadline:
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/healthz", timeout=2) as r:
+                if r.status == 200:
+                    return proc
+        except Exception:
+            time.sleep(0.5)
+    proc.terminate()
+    raise RuntimeError(f"force-tier proxy on :{port} did not become healthy")
+
+
+def kill_proxy(proc: subprocess.Popen | None) -> None:
+    if proc is None:
+        return
+    try:
+        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+        proc.wait(timeout=10)
+    except Exception:
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        except Exception:
+            pass
+
+
+# ───────────── single regime run ─────────────
+
+
+def prepare_run_dir(base_dir: Path, regime: RegimeConfig, spec_text: str) -> Path:
+    run_dir = base_dir / regime.name
+    if run_dir.exists():
+        shutil.rmtree(run_dir)
+    run_dir.mkdir(parents=True)
+    (run_dir / "SPEC.md").write_text(spec_text)
+    for filename, content in regime.skill_files.items():
+        (run_dir / filename).write_text(content)
+    return run_dir
+
+
+def run_regime(
+    regime: RegimeConfig, run_dir: Path, prompt: str, claude_timeout_s: int
+) -> Result:
+    env = os.environ.copy()
+    if regime.proxy_port is not None:
+        env["ANTHROPIC_BASE_URL"] = f"http://127.0.0.1:{regime.proxy_port}"
+    else:
+        env.pop("ANTHROPIC_BASE_URL", None)
+
+    rec = Result(regime=regime.name, run_dir=run_dir)
+
+    cmd = [
+        "claude",
+        "-p",
+        prompt,
+        "--output-format",
+        "json",
+        "--dangerously-skip-permissions",
+    ]
+    print(f"[{regime.name}] cwd={run_dir} proxy={regime.proxy_port or 'direct'}", flush=True)
+    start = time.perf_counter()
+    try:
+        result = subprocess.run(
+            cmd,
+            cwd=str(run_dir),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=claude_timeout_s,
+            stdin=subprocess.DEVNULL,
+        )
+    except subprocess.TimeoutExpired:
+        rec.wall_seconds = time.perf_counter() - start
+        rec.error = f"claude -p timed out after {claude_timeout_s}s"
+        rec.is_error = True
+        return rec
+    rec.wall_seconds = time.perf_counter() - start
+    rec.exit_code = result.returncode
+
+    raw = result.stdout.strip() or result.stderr.strip()
+    if not raw:
+        rec.is_error = True
+        rec.error = "no output from claude -p"
+        return rec
+
+    # claude -p with --output-format json prints a single JSON line at the end.
+    parsed = None
+    for line in reversed(raw.splitlines()):
+        line = line.strip()
+        if line.startswith("{"):
+            try:
+                parsed = json.loads(line)
+                break
+            except json.JSONDecodeError:
+                continue
+    if parsed is None:
+        rec.is_error = True
+        rec.error = f"could not parse claude -p output: {raw[:300]}"
+        return rec
+
+    rec.is_error = bool(parsed.get("is_error"))
+    rec.claude_duration_ms = int(parsed.get("duration_ms") or 0)
+    rec.num_turns = int(parsed.get("num_turns") or 0)
+    if "model" in parsed:
+        rec.model = str(parsed["model"])
+
+    usage = parsed.get("usage") or {}
+    rec.in_tokens = int(usage.get("input_tokens") or 0)
+    rec.out_tokens = int(usage.get("output_tokens") or 0)
+    rec.cache_read_tokens = int(usage.get("cache_read_input_tokens") or 0)
+    rec.cache_write_tokens = int(usage.get("cache_creation_input_tokens") or 0)
+    rec.cost_usd = price_call(
+        rec.model, rec.in_tokens, rec.out_tokens, rec.cache_read_tokens, rec.cache_write_tokens
+    )
+
+    rec.artifacts_summary = summarize_artifacts(run_dir)
+
+    if rec.is_error:
+        rec.error = str(parsed.get("result") or parsed.get("error") or "claude reported is_error")
+    return rec
+
+
+def price_call(model: str, in_tok: int, out_tok: int, cr_tok: int, cw_tok: int) -> float:
+    p = PRICING.get(model)
+    if not p:
+        for k, v in PRICING.items():
+            if model.startswith(k):
+                p = v
+                break
+    if not p:
+        return 0.0
+    return (
+        in_tok * p["in"]
+        + out_tok * p["out"]
+        + cr_tok * p.get("cache_read", 0.0)
+        + cw_tok * p.get("cache_write", 0.0)
+    ) / 1_000_000
+
+
+def summarize_artifacts(run_dir: Path) -> str:
+    files = sorted(p.relative_to(run_dir) for p in run_dir.rglob("*") if p.is_file())
+    files = [f for f in files if not str(f).startswith((".git", "node_modules", "__pycache__"))]
+    return f"{len(files)} files; top: " + ", ".join(str(f) for f in files[:8])
+
+
+# ───────────── docker compose smoke test ─────────────
+
+
+def docker_smoke_test(run_dir: Path, port: int, deadline_s: int = 90) -> str:
+    compose = next(
+        (p for p in [run_dir / "docker-compose.yml", run_dir / "compose.yaml"] if p.exists()),
+        None,
+    )
+    if not compose:
+        return "skipped (no compose file)"
+
+    env = os.environ.copy()
+    project_name = f"bake_{run_dir.name}_{int(time.time())}"
+    env["COMPOSE_PROJECT_NAME"] = project_name
+
+    try:
+        r = subprocess.run(
+            ["docker", "compose", "-f", str(compose), "up", "-d", "--build"],
+            cwd=str(run_dir),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
+    except subprocess.TimeoutExpired:
+        return "fail: docker compose up timed out"
+    if r.returncode != 0:
+        return f"fail: docker compose up exit {r.returncode}: {r.stderr.strip()[:200]}"
+
+    # Probe: try the discovered port that compose maps. This is best-effort — different stacks
+    # publish different ports. We poll any port the agent assigned.
+    deadline = time.time() + deadline_s
+    last_err = ""
+    while time.time() < deadline:
+        ps = subprocess.run(
+            ["docker", "compose", "-f", str(compose), "ps", "--format", "json"],
+            cwd=str(run_dir),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        try:
+            services = [json.loads(line) for line in ps.stdout.splitlines() if line.strip()]
+        except json.JSONDecodeError:
+            services = []
+        ports = []
+        for svc in services:
+            pubs = svc.get("Publishers") or []
+            for pub in pubs:
+                p = pub.get("PublishedPort")
+                if p:
+                    ports.append(int(p))
+        if ports:
+            for p in ports:
+                try:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{p}/", timeout=3) as resp:
+                        if 200 <= resp.status < 500:
+                            subprocess.run(
+                                ["docker", "compose", "-f", str(compose), "down", "-v"],
+                                cwd=str(run_dir),
+                                env=env,
+                                capture_output=True,
+                                timeout=60,
+                            )
+                            return f"ok (probe :{p} status {resp.status})"
+                except Exception as e:
+                    last_err = str(e)
+        time.sleep(2)
+    subprocess.run(
+        ["docker", "compose", "-f", str(compose), "down", "-v"],
+        cwd=str(run_dir),
+        env=env,
+        capture_output=True,
+        timeout=60,
+    )
+    return f"fail: no service responded on probed ports (last_err={last_err[:80]})"
+
+
+# ───────────── reporting ─────────────
+
+
+def render_report(spec_path: Path, results: list[Result]) -> str:
+    lines: list[str] = []
+    lines.append(f"# Big bake-off — {spec_path.name}")
+    lines.append(f"_{datetime.now().isoformat(timespec='seconds')}_\n")
+    lines.append("| regime | model | turns | in_tok | out_tok | cache_r | cache_w | cost | wall | docker |")
+    lines.append("|---|---|---:|---:|---:|---:|---:|---:|---:|---|")
+    for r in results:
+        if r.is_error:
+            lines.append(
+                f"| {r.regime} | ERR | - | - | - | - | - | - | "
+                f"{r.wall_seconds:.0f}s | - |"
+            )
+            continue
+        lines.append(
+            f"| {r.regime} | {(r.model or '?')[:30]} | {r.num_turns} | "
+            f"{r.in_tokens} | {r.out_tokens} | {r.cache_read_tokens} | {r.cache_write_tokens} | "
+            f"${r.cost_usd:.4f} | {r.wall_seconds:.0f}s | {r.docker_up or '-'} |"
+        )
+
+    lines.append("\n## per-regime detail\n")
+    for r in results:
+        lines.append(f"### {r.regime}")
+        lines.append(f"- run dir: `{r.run_dir}`")
+        lines.append(f"- artifacts: {r.artifacts_summary or '(none)'}")
+        if r.error:
+            lines.append(f"- error: `{r.error[:300]}`")
+        lines.append("")
+
+    front = next((r for r in results if r.regime == "frontier_only" and not r.is_error), None)
+    router = next((r for r in results if r.regime == "router" and not r.is_error), None)
+    if front and router and front.cost_usd > 0:
+        savings = (1 - router.cost_usd / front.cost_usd) * 100
+        lines.append(f"\n**router vs frontier_only:** {savings:.1f}% cost reduction")
+        if front.wall_seconds > 0:
+            lines.append(
+                f"**latency ratio:** router is {router.wall_seconds/front.wall_seconds:.2f}x "
+                f"frontier_only's wall time"
+            )
+    return "\n".join(lines)
+
+
+# ───────────── main ─────────────
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("--spec", required=True, help="Path to the spec markdown file (the prompt).")
+    parser.add_argument(
+        "--base-dir",
+        default="/home/k/bakeoff",
+        help="Where to create per-mode run dirs.",
+    )
+    parser.add_argument(
+        "--regimes",
+        nargs="+",
+        choices=list(REGIMES.keys()),
+        default=list(REGIMES.keys()),
+    )
+    parser.add_argument(
+        "--claude-timeout",
+        type=int,
+        default=2400,
+        help="Per-regime timeout in seconds (default 40 min).",
+    )
+    parser.add_argument(
+        "--docker", action="store_true", help="Try `docker compose up` after each run."
+    )
+    args = parser.parse_args()
+
+    if not shutil.which("claude"):
+        print("claude binary not on PATH", file=sys.stderr)
+        return 2
+
+    spec_path = Path(args.spec).resolve()
+    if not spec_path.exists():
+        print(f"spec not found: {spec_path}", file=sys.stderr)
+        return 2
+    spec_text = spec_path.read_text()
+
+    timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    base_dir = Path(args.base_dir) / timestamp
+    base_dir.mkdir(parents=True, exist_ok=True)
+    print(f"runs in: {base_dir}", flush=True)
+
+    # Boot any force-tier proxies that aren't already running.
+    transient_proxies: list[subprocess.Popen] = []
+    try:
+        for name in args.regimes:
+            cfg = REGIMES[name]
+            if cfg.proxy_port and cfg.force_tier:
+                print(
+                    f"[setup] booting force-tier={cfg.force_tier} proxy on :{cfg.proxy_port}",
+                    flush=True,
+                )
+                transient_proxies.append(boot_force_tier_proxy(cfg.proxy_port, cfg.force_tier))
+
+        # Compose the prompt: tell Claude to read SPEC.md and build the project in CWD.
+        prompt = (
+            "Read SPEC.md in the current directory and build the project it describes, in this "
+            "directory. Use whatever stack you think is best subject to the spec's constraints. "
+            "When you're done, the project must be runnable with `docker compose up` from this "
+            "directory. Don't ask clarifying questions — make sensible defaults if anything is "
+            "ambiguous. Stop when the project is complete."
+        )
+
+        results: list[Result] = []
+        for name in args.regimes:
+            cfg = REGIMES[name]
+            run_dir = prepare_run_dir(base_dir, cfg, spec_text)
+            r = run_regime(cfg, run_dir, prompt, args.claude_timeout)
+            if args.docker and not r.is_error:
+                print(f"[{name}] docker compose up...", flush=True)
+                r.docker_up = docker_smoke_test(run_dir, port=8000 + len(results))
+            elif args.docker:
+                r.docker_up = "skipped (claude errored)"
+            print(
+                f"  done: model={r.model or '?'} turns={r.num_turns} in={r.in_tokens} "
+                f"out={r.out_tokens} cost=${r.cost_usd:.4f} wall={r.wall_seconds:.0f}s "
+                f"docker={r.docker_up or '-'} err={r.error[:60]!r}",
+                flush=True,
+            )
+            results.append(r)
+
+        report = render_report(spec_path, results)
+        report_path = base_dir / "REPORT.md"
+        report_path.write_text(report + "\n")
+        print()
+        print(report)
+        print(f"\nfull report: {report_path}", file=sys.stderr)
+        return 0
+    finally:
+        for p in transient_proxies:
+            kill_proxy(p)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

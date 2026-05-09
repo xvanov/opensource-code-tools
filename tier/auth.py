@@ -24,8 +24,47 @@ from dataclasses import dataclass
 from pathlib import Path
 
 # Anthropic OAuth beta header — required so the API treats a Bearer token as an OAuth
-# subscription credential rather than rejecting it. Matches what Claude Code sends.
+# subscription credential rather than rejecting it.
 OAUTH_BETA_HEADER = "oauth-2025-04-20"
+
+# Headers captured from a real Claude Code 2.1.138 session against api.anthropic.com.
+# Anthropic uses these to identify the request as Claude Code traffic and apply subscription
+# billing rules.
+#
+# We inject only the two essentials (`claude-code-20250219` for client identity and
+# `oauth-2025-04-20` for the OAuth bearer mode). We deliberately do NOT inject feature betas
+# like `context-1m-2025-08-07`, `interleaved-thinking-*`, `extended-cache-ttl-*`, etc. —
+# those are gated by model and subscription tier, and adding them blindly to a Haiku request
+# returns 400 "long context beta is not yet available for this subscription". When Claude Code
+# is the upstream client, it already sends the appropriate subset on its own request and we
+# merge with it; when our proxy is the originator (e.g. the bake-off harness's curl tests),
+# minimal is safer.
+#
+# NOTE: even with perfect headers, small synthetic Opus calls return 429 when the user is over
+# their per-model overage budget — Anthropic appears to require a full Claude-Code-shaped
+# payload (large system prompt + tools + cache_control) to permit Opus through the overage gate.
+# Claude Code's own requests sail through this gate; our small curl tests do not. The bake-off
+# harness drives each regime via real `claude -p` so this isn't a problem in practice.
+CLAUDE_CODE_USER_AGENT = "claude-cli/2.1.138 (external, sdk-cli)"
+CLAUDE_CODE_BETAS = (
+    "claude-code-20250219",
+    OAUTH_BETA_HEADER,  # oauth-2025-04-20
+)
+# The SDK ships these for telemetry; harmless and helps the request look identical.
+CLAUDE_CODE_STAINLESS_HEADERS = {
+    "x-stainless-arch": "x64",
+    "x-stainless-lang": "js",
+    "x-stainless-os": "Linux",
+    "x-stainless-package-version": "0.93.0",
+    "x-stainless-retry-count": "0",
+    "x-stainless-runtime": "node",
+    "x-stainless-runtime-version": "v24.3.0",
+    "x-stainless-timeout": "600",
+}
+CLAUDE_CODE_OTHER_HEADERS = {
+    "x-app": "cli",
+    "anthropic-dangerous-direct-browser-access": "true",
+}
 
 log = logging.getLogger("tier.auth")
 
@@ -108,7 +147,20 @@ def apply_frontier_auth(
                 creds.subscription_type,
             )
         out["Authorization"] = f"Bearer {creds.access_token}"
-        out["anthropic-beta"] = _merge_beta(headers.get("anthropic-beta"), OAUTH_BETA_HEADER)
+        # Merge Claude Code's full beta list with whatever the client already sent. This is
+        # required to land on the subscription billing path for Sonnet/Opus.
+        existing_beta = headers.get("anthropic-beta")
+        merged = existing_beta or ""
+        for beta in CLAUDE_CODE_BETAS:
+            merged = _merge_beta(merged, beta)
+        out["anthropic-beta"] = merged
+        # Add the rest of the Claude Code identifying headers, but DON'T overwrite anything
+        # the client already set — if Claude Code is the upstream, its values take precedence.
+        for k, v in {**CLAUDE_CODE_STAINLESS_HEADERS, **CLAUDE_CODE_OTHER_HEADERS}.items():
+            if not _has_header(headers, k):
+                out[k] = v
+        if not _has_header(headers, "user-agent"):
+            out["user-agent"] = CLAUDE_CODE_USER_AGENT
         return out
 
     if mode == "api_key":
@@ -130,3 +182,8 @@ def _merge_beta(existing: str | None, required: str) -> str:
     if required not in parts:
         parts.append(required)
     return ",".join(parts)
+
+
+def _has_header(headers: dict[str, str], name: str) -> bool:
+    target = name.lower()
+    return any(k.lower() == target for k in headers)

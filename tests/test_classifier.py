@@ -108,3 +108,17 @@ def test_review_keyword_routes_frontier() -> None:
     c = Classifier()
     v = c.classify({"messages": [_msg("review this PR for security issues")]})
     assert v.tier == "frontier"
+
+
+def test_force_tier_overrides_everything() -> None:
+    c = Classifier(force_tier="low")
+    # A planning prompt that would normally go to frontier MUST go to low when forced.
+    v = c.classify({"messages": [_msg("plan a migration to multi-tenant")]})
+    assert v.tier == "low"
+    assert "TIER_FORCE_TIER" in v.reason
+
+
+def test_force_tier_invalid_raises() -> None:
+    import pytest
+    with pytest.raises(ValueError, match="force_tier"):
+        Classifier(force_tier="bogus")

@@ -66,7 +66,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if settings.openrouter_api_key:
             openrouter = OpenRouterAdapter(api_key=settings.openrouter_api_key)
 
-        classifier = Classifier(force_tier=settings.tier_force_tier)
+        classifier = Classifier(
+            force_tier=settings.tier_force_tier,
+            first_n_user_messages_frontier=settings.tier_first_n_user_messages_frontier,
+        )
 
         escalation = config.get("escalation", {}) or {}
         dispatcher = Dispatcher(

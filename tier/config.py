@@ -39,6 +39,11 @@ class Settings(BaseSettings):
     # Code — can't set the X-Tier header itself). Valid values: "frontier", "mid", "low".
     tier_force_tier: str | None = None
 
+    # How many initial user messages of a fresh conversation route to frontier (planning
+    # bias) before subsequent turns fall back to the per-call defaults. Set to 0 to disable
+    # the rule entirely (useful for tests where we want raw default routing).
+    tier_first_n_user_messages_frontier: int = 3
+
 
 def load_settings() -> Settings:
     return Settings()

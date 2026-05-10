@@ -9,7 +9,9 @@ def _msg(content: str) -> dict:
 
 
 def test_default_request_goes_to_mid() -> None:
-    c = Classifier()
+    # Disable first-turn-frontier so we can test the actual default fallback (mid) on a
+    # bare 1-message request. With first_n=3 the same request would go to frontier.
+    c = Classifier(first_n_user_messages_frontier=0)
     v = c.classify(
         {"messages": [_msg("write a function that adds two numbers")], "tools": []}
     )
@@ -35,20 +37,78 @@ def test_image_content_forces_frontier() -> None:
     assert "image" in v.reason
 
 
-def test_planning_keyword_forces_frontier() -> None:
-    c = Classifier()
-    v = c.classify({"messages": [_msg("plan the migration to multi-tenant")]})
-    assert v.tier == "frontier"
+def test_planning_keyword_only_fires_when_configured() -> None:
+    # By default, planning keywords are disabled — system-prompt poisoning broke them
+    # on real Claude Code traffic. They must be opted into via constructor.
+    c_default = Classifier(first_n_user_messages_frontier=0)
+    v_default = c_default.classify({"messages": [_msg("plan the migration to multi-tenant")]})
+    assert v_default.tier == "mid"
+
+    c_opt_in = Classifier(
+        planning_keywords=("plan ",), first_n_user_messages_frontier=0
+    )
+    v_opt_in = c_opt_in.classify({"messages": [_msg("plan the migration to multi-tenant")]})
+    assert v_opt_in.tier == "frontier"
 
 
-def test_sensitive_path_forces_frontier() -> None:
-    c = Classifier()
-    v = c.classify({"messages": [_msg("update the file at src/auth/oauth.py")]})
-    assert v.tier == "frontier"
+def test_planning_keyword_does_not_match_system_prompt_when_configured() -> None:
+    """The poison case: system prompt contains 'plan' but user message doesn't.
+    Even with the rule enabled, the system prompt must NOT trigger it."""
+    c = Classifier(planning_keywords=("plan ",), first_n_user_messages_frontier=0)
+    v = c.classify(
+        {
+            "system": "You are a coder. Use plan and design and review patterns.",
+            "messages": [_msg("write a one-line python function that adds 1+1")],
+        }
+    )
+    assert v.tier == "mid"
+
+
+def test_sensitive_path_only_fires_when_configured() -> None:
+    c_default = Classifier(first_n_user_messages_frontier=0)
+    v_default = c_default.classify(
+        {"messages": [_msg("update the file at src/auth/oauth.py")]}
+    )
+    assert v_default.tier == "mid"
+
+    c_opt_in = Classifier(
+        sensitive_paths=("auth/",), first_n_user_messages_frontier=0
+    )
+    v_opt_in = c_opt_in.classify(
+        {"messages": [_msg("update the file at src/auth/oauth.py")]}
+    )
+    assert v_opt_in.tier == "frontier"
+
+
+def test_first_n_user_messages_routes_frontier() -> None:
+    """The replacement for planning-keyword routing: first N user messages of a fresh
+    conversation route to frontier (planning bias), then to mid (execution)."""
+    c = Classifier(first_n_user_messages_frontier=3)
+    # Turn 1: only user message
+    v1 = c.classify({"messages": [_msg("build me a thing")]})
+    assert v1.tier == "frontier"
+    # Turn 2: 2 user messages
+    msgs2 = [
+        _msg("build me a thing"),
+        {"role": "assistant", "content": "ok"},
+        _msg("here's the tool result"),
+    ]
+    v2 = c.classify({"messages": msgs2})
+    assert v2.tier == "frontier"
+    # Turn 4: 4 user messages — past the threshold, falls back to default (mid)
+    msgs4 = msgs2 + [
+        {"role": "assistant", "content": "ok2"},
+        _msg("more"),
+        {"role": "assistant", "content": "ok3"},
+        _msg("even more"),
+    ]
+    v4 = c.classify({"messages": msgs4})
+    assert v4.tier == "mid"
 
 
 def test_read_only_tools_with_small_context_routes_low() -> None:
-    c = Classifier()
+    # Disable first-N-turns rule so tool-palette routing is exercised on a 1-msg request.
+    c = Classifier(first_n_user_messages_frontier=0)
     v = c.classify(
         {
             "messages": [_msg("find every reference to the foo function")],
@@ -63,7 +123,7 @@ def test_read_only_tools_with_small_context_routes_low() -> None:
 
 
 def test_write_tools_disqualify_low_even_with_small_context() -> None:
-    c = Classifier()
+    c = Classifier(first_n_user_messages_frontier=0)
     v = c.classify(
         {
             "messages": [_msg("rename foo to bar everywhere")],
@@ -87,7 +147,7 @@ def test_x_tier_header_overrides() -> None:
 
 
 def test_x_tier_header_invalid_falls_through() -> None:
-    c = Classifier()
+    c = Classifier(first_n_user_messages_frontier=0)
     v = c.classify(
         {"messages": [_msg("write a function")]},
         headers={"x-tier": "magic-tier"},
@@ -104,10 +164,14 @@ def test_long_context_forces_frontier() -> None:
     assert "context" in v.reason
 
 
-def test_review_keyword_routes_frontier() -> None:
-    c = Classifier()
-    v = c.classify({"messages": [_msg("review this PR for security issues")]})
-    assert v.tier == "frontier"
+def test_review_keyword_only_fires_when_configured() -> None:
+    c_default = Classifier(first_n_user_messages_frontier=0)
+    v_default = c_default.classify({"messages": [_msg("review this PR for security issues")]})
+    assert v_default.tier == "mid"
+
+    c_opt_in = Classifier(planning_keywords=("review",), first_n_user_messages_frontier=0)
+    v_opt_in = c_opt_in.classify({"messages": [_msg("review this PR for security issues")]})
+    assert v_opt_in.tier == "frontier"
 
 
 def test_force_tier_overrides_everything() -> None:

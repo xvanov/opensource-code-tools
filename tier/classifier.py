@@ -5,14 +5,28 @@ Anthropic request body plus the incoming headers and returns a Verdict pointing 
 three tiers. The classifier never makes a network call.
 
 Signal precedence (first-match wins):
-    1. X-Tier override header (dev/debug)
-    2. Image content present       → frontier  (OSS tiers don't do vision reliably)
-    3. Sensitive paths mentioned   → frontier  (security/auth/migrations etc.)
-    4. Planning keywords           → frontier  (plan/design/review/audit)
-    5. Long context (>100k tokens) → frontier  (low-tier context windows are short)
-    6. Read-only tool palette + small context → low
-    7. Write tools requested but small context → mid
-    8. Default                     → mid
+    1. TIER_FORCE_TIER env override                 → forced tier
+    2. X-Tier override header (dev/debug)           → forced tier
+    3. Image content present                        → frontier
+    4. Long context (>100k tokens)                  → frontier
+    5. First N user messages of a conversation      → frontier (planning bias)
+    6. Read-only tool palette + small context       → low
+    7. Default                                      → mid
+
+Why no planning-keyword or sensitive-path rule by default
+---------------------------------------------------------
+A real Claude Code request bundles a ~70K-token cached system prompt that contains the
+words "plan", "design", "review", "audit", "auth/", "security/", etc. natively as part
+of the agent's standing instructions. Scanning request text for those keywords therefore
+matched on EVERY call and dumped the whole router back into frontier — making "router"
+indistinguishable from "frontier_only" on real workloads. We replaced it with a conversation-
+position rule (param `first_n_user_messages_frontier`, default 3): the first N turns of a
+fresh agent session — which is when the agent reads the spec, makes a TodoWrite plan, and
+fixes its architecture — go to frontier. Subsequent execution turns go to mid. This gives the
+router a real, deterministic edge over pure-OSS without cratering on Claude Code system-prompt
+noise. The keyword and path rules are still wired up; they're just disabled by default. Pass
+non-empty `planning_keywords=` / `sensitive_paths=` to re-enable for narrow use cases (and
+note they only scan user-message content, not the system prompt).
 """
 from __future__ import annotations
 
@@ -73,14 +87,21 @@ class Classifier:
         *,
         long_context_tokens: int = 100_000,
         low_context_tokens: int = 32_000,
-        sensitive_paths: tuple[str, ...] = SENSITIVE_PATH_FRAGMENTS,
-        planning_keywords: tuple[str, ...] = PLANNING_KEYWORDS,
+        # Disabled by default — the system prompt poisons keyword matching. Pass non-empty
+        # tuples to re-enable; they will only scan user-message content (not system prompt).
+        sensitive_paths: tuple[str, ...] = (),
+        planning_keywords: tuple[str, ...] = (),
+        # The first N user messages of a fresh conversation route to frontier (planning
+        # bias). Subsequent execution turns route mid by default. N=3 keeps it cheap while
+        # still giving Opus the planning + a couple of revision turns.
+        first_n_user_messages_frontier: int = 3,
         force_tier: str | None = None,
     ) -> None:
         self._long_context_tokens = long_context_tokens
         self._low_context_tokens = low_context_tokens
         self._sensitive_paths = sensitive_paths
         self._planning_keywords = planning_keywords
+        self._first_n_user_messages_frontier = max(0, int(first_n_user_messages_frontier))
         if force_tier and force_tier not in VALID_TIERS:
             raise ValueError(
                 f"force_tier={force_tier!r} not in {VALID_TIERS}; check TIER_FORCE_TIER env"
@@ -115,20 +136,22 @@ class Classifier:
         if self._has_images(request):
             return Verdict(tier="frontier", reason="image content present")
 
-        # 3. Sensitive paths.
-        all_text = self._all_text(request).lower()
-        signals["context_chars"] = len(all_text)
+        # 3 & 4. Sensitive-paths and planning-keyword rules (DISABLED by default — see
+        # module docstring). When configured, scan ONLY user-message text to avoid being
+        # poisoned by Claude Code's huge static system prompt.
+        user_text = self._user_messages_text(request).lower() if (
+            self._sensitive_paths or self._planning_keywords
+        ) else ""
+        signals["user_text_chars"] = len(user_text)
         for frag in self._sensitive_paths:
-            if frag in all_text:
+            if frag in user_text:
                 return Verdict(
                     tier="frontier",
                     reason=f"sensitive path fragment: {frag!r}",
                     signals=signals | {"sensitive_path": frag},
                 )
-
-        # 4. Planning keywords.
         for kw in self._planning_keywords:
-            if kw in all_text:
+            if kw in user_text:
                 return Verdict(
                     tier="frontier",
                     reason=f"planning keyword: {kw.strip()!r}",
@@ -136,7 +159,8 @@ class Classifier:
                     signals=signals | {"planning_keyword": kw.strip()},
                 )
 
-        # 5. Token-budget gate.
+        # 5. Token-budget gate. Scan whole context (system + messages) for size.
+        all_text = self._all_text(request)
         ctx_tokens = self._estimate_tokens(all_text)
         signals["context_tokens"] = ctx_tokens
         if ctx_tokens > self._long_context_tokens:
@@ -147,7 +171,21 @@ class Classifier:
                 signals=signals,
             )
 
-        # 6/7. Tool palette analysis.
+        # 6. Conversation-position rule: first N user messages → frontier. This is the
+        # main "smart" signal that gives router a real cost/quality edge over pure-OSS.
+        n_user = sum(
+            1 for m in (request.get("messages") or []) if m.get("role") == "user"
+        )
+        signals["n_user_messages"] = n_user
+        if self._first_n_user_messages_frontier and n_user <= self._first_n_user_messages_frontier:
+            return Verdict(
+                tier="frontier",
+                reason=f"first {n_user} user message(s) of conversation",
+                confidence=0.9,
+                signals=signals,
+            )
+
+        # 7. Tool palette analysis.
         tool_names = self._tool_names(request)
         signals["tool_names"] = sorted(tool_names)
         has_write = bool(tool_names & WRITE_TOOLS)
@@ -194,6 +232,9 @@ class Classifier:
         return len(text) // 4
 
     def _all_text(self, request: dict[str, Any]) -> str:
+        """Concatenate system + messages + tool-call inputs + tool-result text. Used for
+        TOTAL CONTEXT SIZE estimation. Don't use this for keyword matching — the system
+        prompt is constant Claude-Code noise that poisons every scan."""
         import json as _json
 
         parts: list[str] = []
@@ -220,6 +261,33 @@ class Classifier:
                         parts.append(b.get("name", ""))
                         parts.append(_json.dumps(b.get("input", {}) or {}))
                     elif t == "tool_result":
+                        c = b.get("content", "")
+                        if isinstance(c, str):
+                            parts.append(c)
+                        elif isinstance(c, list):
+                            for cb in c:
+                                if isinstance(cb, dict) and cb.get("type") == "text":
+                                    parts.append(cb.get("text", ""))
+        return "\n".join(parts)
+
+    def _user_messages_text(self, request: dict[str, Any]) -> str:
+        """Concatenate ONLY user-role message text content. Used for keyword/path scans
+        when those rules are configured. Excludes system prompt, tool definitions, and
+        assistant-side reasoning."""
+        parts: list[str] = []
+        for m in request.get("messages", []) or []:
+            if m.get("role") != "user":
+                continue
+            content = m.get("content", "")
+            if isinstance(content, str):
+                parts.append(content)
+            elif isinstance(content, list):
+                for b in content:
+                    if not isinstance(b, dict):
+                        continue
+                    if b.get("type") == "text":
+                        parts.append(b.get("text", ""))
+                    elif b.get("type") == "tool_result":
                         c = b.get("content", "")
                         if isinstance(c, str):
                             parts.append(c)

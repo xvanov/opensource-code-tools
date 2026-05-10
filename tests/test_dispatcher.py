@@ -70,6 +70,10 @@ def settings(config_path: Path, tmp_path: Path) -> Settings:
         claude_credentials_path=creds,
         openrouter_api_key="sk-or-test",
         tier_config=config_path,
+        # Tests assume per-call default routing; disable the planning-bias rule that
+        # routes the first N user messages to frontier — those have their own dedicated
+        # tests in test_classifier.py.
+        tier_first_n_user_messages_frontier=0,
     )
 
 
@@ -86,6 +90,7 @@ def client(settings: Settings, tmp_path: Path, monkeypatch):
 
 @respx.mock
 def test_planning_request_routes_to_frontier(client: TestClient) -> None:
+    """X-Tier=frontier override is the deterministic way to force frontier routing."""
     upstream = respx.post("https://upstream.test/v1/messages").mock(
         return_value=httpx.Response(
             200, json={"id": "msg_front", "type": "message", "content": []}
@@ -98,6 +103,7 @@ def test_planning_request_routes_to_frontier(client: TestClient) -> None:
             "max_tokens": 32,
             "messages": [{"role": "user", "content": "plan a migration"}],
         },
+        headers={"x-tier": "frontier"},
     )
     assert resp.status_code == 200
     assert upstream.called
@@ -298,6 +304,7 @@ def test_frontier_buffered_response_records_tokens(client: TestClient) -> None:
             "max_tokens": 8,
             "messages": [{"role": "user", "content": "plan a migration"}],
         },
+        headers={"x-tier": "frontier"},
     )
     assert resp.status_code == 200
     assert resp.headers["x-tier"] == "frontier"

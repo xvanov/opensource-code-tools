@@ -107,6 +107,7 @@ class AnthropicPassthrough:
         body: bytes,
         *,
         on_event: Callable[[SSEEvent], None] | None = None,
+        on_headers: Callable[[dict[str, str]], None] | None = None,
     ) -> StreamingResponse:
         headers = self._resolve_headers(request)
 
@@ -115,6 +116,11 @@ class AnthropicPassthrough:
             async with self._client.stream(
                 request.method, path, headers=headers, content=body
             ) as upstream:
+                if on_headers is not None:
+                    try:
+                        on_headers(dict(upstream.headers))
+                    except Exception:
+                        log.exception("on_headers callback raised — ignoring")
                 async for chunk in upstream.aiter_raw():
                     if not chunk:
                         continue

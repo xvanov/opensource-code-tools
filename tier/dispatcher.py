@@ -206,6 +206,14 @@ class Dispatcher:
                 rec.output_tokens = int(
                     openai_resp.get("usage", {}).get("completion_tokens", 0) or 0
                 )
+                # Capture the OpenRouter generation id and provider so `tier reconcile`
+                # can later fetch the authoritative billed cost via /api/v1/generation/{id}.
+                if openai_resp.get("id"):
+                    rec.extra["openrouter_id"] = openai_resp["id"]
+                if openai_resp.get("provider"):
+                    rec.extra["openrouter_provider"] = openai_resp["provider"]
+                if openai_resp.get("model"):
+                    rec.extra["upstream_model"] = openai_resp["model"]
             anthropic_msg = openai_response_to_anthropic(openai_resp)
             return anthropic_msg, openai_resp
 
@@ -242,8 +250,15 @@ class Dispatcher:
                     rec.input_tokens = tap.input_tokens
                     rec.output_tokens = tap.output_tokens
 
+                def _on_headers(hdrs):
+                    _capture_anthropic_ratelimit(hdrs, rec)
+
                 response = await self.anthropic.forward_stream(
-                    request, "/v1/messages", body_bytes, on_event=_on_event
+                    request,
+                    "/v1/messages",
+                    body_bytes,
+                    on_event=_on_event,
+                    on_headers=_on_headers,
                 )
                 # Wrap the StreamingResponse iterator so we close the record after the stream
                 # finishes — only then do we have final token counts.
@@ -271,8 +286,18 @@ class Dispatcher:
                 usage = payload.get("usage", {}) or {}
                 rec.input_tokens = int(usage.get("input_tokens", 0) or 0)
                 rec.output_tokens = int(usage.get("output_tokens", 0) or 0)
+                # Capture cache token counts too — they affect subscription budget consumption.
+                rec.extra["cache_creation_input_tokens"] = int(
+                    usage.get("cache_creation_input_tokens", 0) or 0
+                )
+                rec.extra["cache_read_input_tokens"] = int(
+                    usage.get("cache_read_input_tokens", 0) or 0
+                )
+                if payload.get("model"):
+                    rec.extra["upstream_model"] = payload["model"]
             except (json.JSONDecodeError, ValueError, TypeError):
                 pass
+            _capture_anthropic_ratelimit(upstream_headers, rec)
             rec_cm.__exit__(None, None, None)
 
             headers = filter_response_headers(upstream_headers)
@@ -344,6 +369,55 @@ class Dispatcher:
                 headers={**headers, "cache-control": "no-cache", "x-accel-buffering": "no"},
             )
         return JSONResponse(content=anthropic_msg, headers=headers)
+
+
+_ANTHROPIC_RATELIMIT_HEADERS = (
+    "anthropic-ratelimit-unified-status",
+    "anthropic-ratelimit-unified-5h-status",
+    "anthropic-ratelimit-unified-5h-utilization",
+    "anthropic-ratelimit-unified-5h-reset",
+    "anthropic-ratelimit-unified-7d-status",
+    "anthropic-ratelimit-unified-7d-utilization",
+    "anthropic-ratelimit-unified-7d-reset",
+    "anthropic-ratelimit-unified-overage-status",
+    "anthropic-ratelimit-unified-overage-utilization",
+    "anthropic-ratelimit-unified-overage-reset",
+    "anthropic-ratelimit-unified-overage-surpassed-threshold",
+    "anthropic-ratelimit-unified-fallback-percentage",
+    "anthropic-ratelimit-unified-representative-claim",
+    "anthropic-ratelimit-unified-reset",
+    "anthropic-organization-id",
+)
+
+
+def _capture_anthropic_ratelimit(headers, rec) -> None:
+    """Stash relevant rate-limit headers on the CallRecord so subscription_rate can analyze."""
+    if not headers:
+        return
+    # Headers may be httpx.Headers (case-insensitive) or a plain dict; normalize lookup.
+    lookup = {}
+    items = headers.items() if hasattr(headers, "items") else headers
+    for k, v in items:
+        lookup[k.lower()] = v
+    captured = {}
+    for name in _ANTHROPIC_RATELIMIT_HEADERS:
+        v = lookup.get(name)
+        if v is not None:
+            # Numeric utilization fields → float; reset epoch fields → int; status → str.
+            if name.endswith("-utilization") or name.endswith("-fallback-percentage") or name.endswith("-surpassed-threshold"):
+                try:
+                    captured[name] = float(v)
+                except (ValueError, TypeError):
+                    captured[name] = v
+            elif name.endswith("-reset"):
+                try:
+                    captured[name] = int(v)
+                except (ValueError, TypeError):
+                    captured[name] = v
+            else:
+                captured[name] = v
+    if captured:
+        rec.extra["anthropic_ratelimit"] = captured
 
 
 def _next_tier_up(order: list[str], current: str) -> str:

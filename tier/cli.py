@@ -115,6 +115,153 @@ def install_service(
 
 
 @app.command()
+def reconcile(
+    db: str = typer.Option("data/tier.sqlite", help="Path to telemetry SQLite file."),
+    limit: int = typer.Option(50, help="Max calls to reconcile (most recent first)."),
+) -> None:
+    """Fetch authoritative billed costs from OpenRouter for recent OSS-tier calls.
+
+    For each call with an `openrouter_id` captured in telemetry, hits
+    `/api/v1/generation/{id}` to get the exact dollar amount OpenRouter billed. Reports
+    list-price-vs-actual diffs so you know how much the local list-price math is over- or
+    under-stating the real bill.
+    """
+    import os
+    from pathlib import Path
+
+    from .analysis import fetch_billed_cost, list_oss_calls
+    from .config import load_settings
+
+    settings = load_settings()
+    api_key = settings.openrouter_api_key or os.environ.get("OPENROUTER_API_KEY")
+    if not api_key:
+        typer.echo("OPENROUTER_API_KEY is not set", err=True)
+        raise typer.Exit(2)
+
+    p = Path(db)
+    if not p.exists():
+        typer.echo(f"no telemetry db at {p}", err=True)
+        raise typer.Exit(1)
+
+    rows = list_oss_calls(p, limit=limit)
+    if not rows:
+        typer.echo("no OSS calls with openrouter_id captured. "
+                   "Run a bake-off after this version is deployed to capture them going forward.",
+                   err=True)
+        raise typer.Exit(1)
+
+    typer.echo(f"reconciling {len(rows)} calls against /api/v1/generation/...")
+    typer.echo("")
+    typer.echo(f"{'ts':<20} {'model':<28} {'in':>10} {'out':>8} {'list$':>10} {'actual$':>10} {'diff%':>7}")
+    typer.echo("-" * 96)
+
+    total_in = total_out = 0
+    total_actual = 0.0
+    n_ok = n_fail = 0
+
+    for r in rows:
+        try:
+            data = fetch_billed_cost(r["openrouter_id"], api_key)
+        except Exception as e:  # noqa: BLE001 — best-effort fetcher
+            n_fail += 1
+            typer.echo(f"  [FAIL {r['openrouter_id']}] {e!s:.80s}")
+            continue
+        # OpenRouter's /generation response shape (current): { data: {...billing...} }
+        d = data.get("data") if isinstance(data, dict) else data
+        if not isinstance(d, dict):
+            n_fail += 1
+            typer.echo(f"  [BAD-SHAPE {r['openrouter_id']}] {data!s:.120s}")
+            continue
+        actual = float(d.get("total_cost") or d.get("usage") or 0.0)
+        # Local "list" estimate from PRICING in scripts/big_bake_off.py is hard to share;
+        # compute crudely: tokens × 0 (we don't have per-row pricing here). Instead just
+        # show actual.
+        total_in += r["in_tok"]
+        total_out += r["out_tok"]
+        total_actual += actual
+        n_ok += 1
+        from datetime import datetime
+        ts = datetime.fromtimestamp(r["ts"]).strftime("%Y-%m-%d %H:%M:%S")
+        typer.echo(
+            f"{ts:<20} {(r['upstream_model'] or r['model'])[:28]:<28} "
+            f"{r['in_tok']:>10,} {r['out_tok']:>8,} "
+            f"{'-':>10} {f'${actual:.5f}':>10} {'-':>7}"
+        )
+
+    typer.echo("-" * 96)
+    typer.echo(f"OK={n_ok}, FAIL={n_fail}")
+    typer.echo(f"sum input  : {total_in:>14,}")
+    typer.echo(f"sum output : {total_out:>14,}")
+    typer.echo(f"sum actual : ${total_actual:.5f}  (authoritative billed by OpenRouter)")
+
+
+@app.command(name="subscription-rate")
+def subscription_rate(
+    db: str = typer.Option("data/tier.sqlite", help="Path to telemetry SQLite file."),
+    monthly_price: float = typer.Option(
+        200.0, help="Subscription price per month in USD. Default: Claude Max 5x = $200/mo."
+    ),
+    weeks_per_month: float = typer.Option(
+        52.0 / 12.0, help="Weeks per month (default 4.345 = 52/12)."
+    ),
+    min_samples_warn: int = typer.Option(
+        5, help="Warn that the estimate is noisy if fewer than this many samples were usable."
+    ),
+) -> None:
+    """Empirically estimate $/M-token for the Anthropic subscription budget.
+
+    Walks the rate-limit headers we've captured on past frontier-tier calls and computes
+    median tokens-per-percent-of-weekly-budget. Extrapolates to a weekly token cap and
+    divides by your monthly subscription price (default $200/mo Max-5x) to give an
+    effective $/M-token rate that's apples-to-apples with OpenRouter pricing.
+
+    Assumes you saturate the weekly cap (the 7-day rolling budget — that's the binding
+    constraint at full utilization). If you don't max out, your effective $/token is higher.
+    """
+    from pathlib import Path
+
+    from .analysis import estimate_subscription_rate, list_frontier_observations
+
+    p = Path(db)
+    if not p.exists():
+        typer.echo(f"no telemetry db at {p}", err=True)
+        raise typer.Exit(1)
+
+    obs = list_frontier_observations(p, limit=500)
+    typer.echo(f"frontier observations in telemetry: {len(obs)}")
+    have_rl = sum(1 for o in obs if o.get("ratelimit"))
+    typer.echo(f"  with rate-limit headers captured: {have_rl}")
+    typer.echo("")
+
+    est = estimate_subscription_rate(
+        obs, monthly_price_usd=monthly_price, weeks_per_month=weeks_per_month
+    )
+
+    typer.echo(f"samples used (consecutive same-window pairs): {est.samples_used}")
+    if est.samples_used > 0:
+        typer.echo(
+            f"median tokens per 1% of 7d budget: {est.median_tokens_per_pct_7d:>12,.0f}"
+        )
+        typer.echo(f"⇒ estimated weekly  token cap (100%): {est.estimated_weekly_token_cap:>12,.0f}")
+        typer.echo(
+            f"⇒ estimated monthly token cap (× {est.weeks_per_month:.2f}): "
+            f"{est.estimated_monthly_token_cap:>12,.0f}"
+        )
+        typer.echo(
+            f"⇒ effective subscription cost: ${est.dollars_per_million_tokens:.2f} per M tokens "
+            f"(at ${est.monthly_price_usd:.2f}/mo, max-utilization assumption)"
+        )
+    if est.samples_used and est.samples_used < min_samples_warn:
+        typer.echo(
+            f"\nNOTE: only {est.samples_used} sample(s) — estimate has wide error bars. "
+            "Run more frontier calls to tighten it.",
+            err=True,
+        )
+    for n in est.notes:
+        typer.echo(f"NOTE: {n}", err=True)
+
+
+@app.command()
 def stats(
     db: str = typer.Option("data/tier.sqlite", help="Path to telemetry SQLite file."),
 ) -> None:

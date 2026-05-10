@@ -53,7 +53,8 @@ def test_subscription_rate_no_observations(tmp_path: Path) -> None:
     assert obs == []
     est = estimate_subscription_rate(obs)
     assert est.samples_used == 0
-    assert est.dollars_per_million_tokens == float("inf")
+    assert est.dollars_per_million_tokens_raw == float("inf")
+    assert est.dollars_per_million_tokens_weighted == float("inf")
     assert any("no frontier observations" in n for n in est.notes)
 
 
@@ -89,9 +90,9 @@ def test_subscription_rate_basic_extrapolation(tmp_path: Path) -> None:
     # 10,000 tokens for 1pp ⇒ 1,000,000 tokens at 100%; ×4.345 weeks ⇒ ~4.345M/mo;
     # at $200/mo ⇒ ~$46/M tokens.
     assert est.samples_used == 1
-    assert abs(est.median_tokens_per_pct_7d - 10000.0) < 1e-6
-    assert abs(est.estimated_weekly_token_cap - 1_000_000.0) < 1e-3
-    assert 40.0 < est.dollars_per_million_tokens < 50.0
+    assert abs(est.median_tokens_per_pct_7d_raw - 10000.0) < 1e-6
+    assert abs(est.estimated_weekly_token_cap_raw - 1_000_000.0) < 1e-3
+    assert 40.0 < est.dollars_per_million_tokens_raw < 50.0
 
 
 def test_subscription_rate_skips_cross_window(tmp_path: Path) -> None:

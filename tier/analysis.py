@@ -112,12 +112,20 @@ def list_oss_calls(db_path: Path, *, limit: int | None = None) -> list[dict[str,
 @dataclass
 class SubscriptionEstimate:
     samples_used: int
-    median_tokens_per_pct_7d: float
-    estimated_weekly_token_cap: float
-    estimated_monthly_token_cap: float
+    # Two views, both reported. Raw is what people usually mean by "tokens" (fresh
+    # input+output you write to / read from the API). Weighted also includes cache
+    # reads (at 10%) and cache writes (at full weight) as a closer proxy for what
+    # actually consumes the subscription budget.
+    median_tokens_per_pct_7d_raw: float       # (in + out) / pct
+    median_tokens_per_pct_7d_weighted: float  # (in + out + cache_w + cache_r * 0.1) / pct
+    estimated_weekly_token_cap_raw: float
+    estimated_weekly_token_cap_weighted: float
+    estimated_monthly_token_cap_raw: float
+    estimated_monthly_token_cap_weighted: float
     monthly_price_usd: float
     weeks_per_month: float
-    dollars_per_million_tokens: float
+    dollars_per_million_tokens_raw: float
+    dollars_per_million_tokens_weighted: float
     notes: list[str]
 
 
@@ -188,19 +196,27 @@ def estimate_subscription_rate(
     obs = sorted(observations, key=lambda o: o["ts"])
     notes: list[str] = []
 
-    if not obs:
+    def _empty(notes_extra: list[str]) -> SubscriptionEstimate:
         return SubscriptionEstimate(
             samples_used=0,
-            median_tokens_per_pct_7d=0.0,
-            estimated_weekly_token_cap=0.0,
-            estimated_monthly_token_cap=0.0,
+            median_tokens_per_pct_7d_raw=0.0,
+            median_tokens_per_pct_7d_weighted=0.0,
+            estimated_weekly_token_cap_raw=0.0,
+            estimated_weekly_token_cap_weighted=0.0,
+            estimated_monthly_token_cap_raw=0.0,
+            estimated_monthly_token_cap_weighted=0.0,
             monthly_price_usd=monthly_price_usd,
             weeks_per_month=weeks_per_month,
-            dollars_per_million_tokens=float("inf"),
-            notes=["no frontier observations in telemetry — run a few frontier calls first"],
+            dollars_per_million_tokens_raw=float("inf"),
+            dollars_per_million_tokens_weighted=float("inf"),
+            notes=notes + notes_extra,
         )
 
-    samples: list[float] = []
+    if not obs:
+        return _empty(["no frontier observations in telemetry — run a few frontier calls first"])
+
+    raw_samples: list[float] = []
+    weighted_samples: list[float] = []
     for prev, curr in zip(obs, obs[1:]):
         rl_p = prev["ratelimit"] or {}
         rl_c = curr["ratelimit"] or {}
@@ -210,58 +226,61 @@ def estimate_subscription_rate(
         r_c = rl_c.get("anthropic-ratelimit-unified-7d-reset")
         if u_p is None or u_c is None:
             continue
-        # Same weekly-window only — if the reset rolled over, skip.
         if r_p is not None and r_c is not None and r_p != r_c:
             continue
-        util_delta = u_c - u_p  # post-current minus post-previous = jump caused by `curr`
+        util_delta = u_c - u_p
         if util_delta <= 0:
-            # Either we caught a counter that doesn't tick on every call, or there was a
-            # reset / floating-point noise. Drop the sample.
             continue
-        tokens = (curr["in_tok"] or 0) + (curr["out_tok"] or 0)
-        if tokens <= 0:
+        in_tok = curr["in_tok"] or 0
+        out_tok = curr["out_tok"] or 0
+        cache_r = curr.get("cache_read", 0) or 0
+        cache_w = curr.get("cache_write", 0) or 0
+        raw_total = in_tok + out_tok
+        # Anthropic prices cache-read at ~10% of fresh-input ($1.50 vs $15 per M for Opus)
+        # and cache-write at ~25% above fresh-input ($18.75 vs $15 per M). Use these to
+        # weight token-equivalents roughly toward the underlying cost.
+        weighted_total = in_tok + out_tok + cache_r * 0.10 + cache_w * 1.25
+        if weighted_total <= 0:
             continue
-        # tokens_per_pct_of_weekly = tokens / (util_delta_as_percent_points)
-        # util is a fraction in [0,1] in our captured headers; convert to percent for clarity.
         pct_delta = util_delta * 100.0
         if pct_delta <= 0:
             continue
-        samples.append(tokens / pct_delta)
+        if raw_total > 0:
+            raw_samples.append(raw_total / pct_delta)
+        weighted_samples.append(weighted_total / pct_delta)
 
-    if not samples:
-        notes.append(
+    if not weighted_samples:
+        return _empty([
             "found frontier calls but no usable consecutive-pair deltas (need ≥ 2 calls "
             "in the same 7-day window with non-trivial utilization changes)."
-        )
-        return SubscriptionEstimate(
-            samples_used=0,
-            median_tokens_per_pct_7d=0.0,
-            estimated_weekly_token_cap=0.0,
-            estimated_monthly_token_cap=0.0,
-            monthly_price_usd=monthly_price_usd,
-            weeks_per_month=weeks_per_month,
-            dollars_per_million_tokens=float("inf"),
-            notes=notes,
-        )
+        ])
 
-    if len(samples) < 5:
+    if len(weighted_samples) < 5:
         notes.append(
-            f"only {len(samples)} usable sample(s); estimate has wide error bars. "
+            f"only {len(weighted_samples)} usable sample(s); estimate has wide error bars. "
             "Run more frontier calls (e.g. a router or frontier_only bake-off) for confidence."
         )
 
-    median_tokens_per_pct = statistics.median(samples)
-    weekly_cap = median_tokens_per_pct * 100.0
-    monthly_cap = weekly_cap * weeks_per_month
-    dollars_per_million = (monthly_price_usd / monthly_cap) * 1_000_000
+    median_raw = statistics.median(raw_samples) if raw_samples else 0.0
+    median_weighted = statistics.median(weighted_samples)
+    cap_w_raw = median_raw * 100.0
+    cap_w_weighted = median_weighted * 100.0
+    cap_m_raw = cap_w_raw * weeks_per_month
+    cap_m_weighted = cap_w_weighted * weeks_per_month
+    rate_raw = (monthly_price_usd / cap_m_raw) * 1_000_000 if cap_m_raw else float("inf")
+    rate_weighted = (monthly_price_usd / cap_m_weighted) * 1_000_000 if cap_m_weighted else float("inf")
 
     return SubscriptionEstimate(
-        samples_used=len(samples),
-        median_tokens_per_pct_7d=median_tokens_per_pct,
-        estimated_weekly_token_cap=weekly_cap,
-        estimated_monthly_token_cap=monthly_cap,
+        samples_used=len(weighted_samples),
+        median_tokens_per_pct_7d_raw=median_raw,
+        median_tokens_per_pct_7d_weighted=median_weighted,
+        estimated_weekly_token_cap_raw=cap_w_raw,
+        estimated_weekly_token_cap_weighted=cap_w_weighted,
+        estimated_monthly_token_cap_raw=cap_m_raw,
+        estimated_monthly_token_cap_weighted=cap_m_weighted,
         monthly_price_usd=monthly_price_usd,
         weeks_per_month=weeks_per_month,
-        dollars_per_million_tokens=dollars_per_million,
+        dollars_per_million_tokens_raw=rate_raw,
+        dollars_per_million_tokens_weighted=rate_weighted,
         notes=notes,
     )

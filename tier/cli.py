@@ -239,17 +239,40 @@ def subscription_rate(
 
     typer.echo(f"samples used (consecutive same-window pairs): {est.samples_used}")
     if est.samples_used > 0:
+        typer.echo("")
+        typer.echo("Two views — pick whichever framing matches what you want to compare:")
+        typer.echo("")
+        typer.echo("  RAW (in + out only — apples-to-apples with OpenRouter pricing):")
         typer.echo(
-            f"median tokens per 1% of 7d budget: {est.median_tokens_per_pct_7d:>12,.0f}"
+            f"    median tokens per 1pp of 7d budget: {est.median_tokens_per_pct_7d_raw:>14,.0f}"
         )
-        typer.echo(f"⇒ estimated weekly  token cap (100%): {est.estimated_weekly_token_cap:>12,.0f}")
         typer.echo(
-            f"⇒ estimated monthly token cap (× {est.weeks_per_month:.2f}): "
-            f"{est.estimated_monthly_token_cap:>12,.0f}"
+            f"    ⇒ weekly  cap (100%):                 {est.estimated_weekly_token_cap_raw:>14,.0f}"
         )
         typer.echo(
-            f"⇒ effective subscription cost: ${est.dollars_per_million_tokens:.2f} per M tokens "
-            f"(at ${est.monthly_price_usd:.2f}/mo, max-utilization assumption)"
+            f"    ⇒ monthly cap (×{est.weeks_per_month:.2f}):              {est.estimated_monthly_token_cap_raw:>14,.0f}"
+        )
+        typer.echo(
+            f"    ⇒ effective subscription cost:       ${est.dollars_per_million_tokens_raw:>10.2f} per M tokens"
+        )
+        typer.echo("")
+        typer.echo("  WEIGHTED (counts cache_read at 10%, cache_write at 125% — closer to what")
+        typer.echo("             Anthropic actually charges API customers per call):")
+        typer.echo(
+            f"    median tokens per 1pp of 7d budget: {est.median_tokens_per_pct_7d_weighted:>14,.0f}"
+        )
+        typer.echo(
+            f"    ⇒ weekly  cap (100%):                 {est.estimated_weekly_token_cap_weighted:>14,.0f}"
+        )
+        typer.echo(
+            f"    ⇒ monthly cap (×{est.weeks_per_month:.2f}):              {est.estimated_monthly_token_cap_weighted:>14,.0f}"
+        )
+        typer.echo(
+            f"    ⇒ effective subscription cost:       ${est.dollars_per_million_tokens_weighted:>10.2f} per M tokens"
+        )
+        typer.echo("")
+        typer.echo(
+            f"(at ${est.monthly_price_usd:.2f}/mo, assumes you saturate the 7d cap — best case for $/token)"
         )
     if est.samples_used and est.samples_used < min_samples_warn:
         typer.echo(

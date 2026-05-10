@@ -299,6 +299,34 @@ def summarize_artifacts(run_dir: Path) -> str:
     return f"{len(files)} files; top: " + ", ".join(str(f) for f in files[:8])
 
 
+def _archive_previous_regimes(
+    base_dir: Path, regime_names: list[str], current_index: int
+) -> list[Path]:
+    """Move all previously-completed regime dirs out of base_dir BEFORE the next regime
+    starts, so the next agent — which has Bash/Read access to the filesystem — can't list
+    siblings. The archive lives outside base_dir entirely (sibling timestamp under
+    `.bakeoff-archive/`), so even an `ls ../` inside the run dir won't reveal them.
+    Returns the list of archived destination paths.
+    """
+    if current_index == 0:
+        return []
+    archive_root = base_dir.parent.parent / ".bakeoff-archive" / base_dir.name
+    archive_root.mkdir(parents=True, exist_ok=True)
+    moved: list[Path] = []
+    for prev in regime_names[:current_index]:
+        prev_run = base_dir / prev
+        if prev_run.exists():
+            dest = archive_root / prev
+            if dest.exists():
+                shutil.rmtree(dest)
+            shutil.move(str(prev_run), str(dest))
+            moved.append(dest)
+        prev_zip = base_dir / f"{prev}.zip"
+        if prev_zip.exists():
+            shutil.move(str(prev_zip), str(archive_root / prev_zip.name))
+    return moved
+
+
 def _zip_run_dir(run_dir: Path, dest: Path) -> Path:
     """Zip a regime's run dir, stripping Python build droppings first. Returns dest path."""
     import zipfile
@@ -553,8 +581,14 @@ def main() -> int:
         if fixtures_dir is not None:
             print(f"[setup] fixtures from {fixtures_dir} will be copied into each run's samples/", flush=True)
 
-        for name in args.regimes:
+        for i, name in enumerate(args.regimes):
             cfg = REGIMES[name]
+            # Hide all previously-completed regime dirs (and their zips) before this
+            # regime starts. They get moved to ../.bakeoff-archive/<ts>/<prev>/ so this
+            # agent sees only its own freshly-prepared dir under base_dir.
+            archived = _archive_previous_regimes(base_dir, args.regimes, i)
+            for d in archived:
+                print(f"[setup] archived previous run -> {d}", flush=True)
             run_dir = prepare_run_dir(base_dir, cfg, spec_text, fixtures_dir=fixtures_dir)
             r = run_regime(cfg, run_dir, prompt, args.claude_timeout)
             if args.docker and not r.is_error:

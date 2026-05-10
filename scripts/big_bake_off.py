@@ -188,9 +188,82 @@ def prepare_run_dir(
     return run_dir
 
 
+def _find_session_log(run_dir: Path) -> Path | None:
+    """Find the claude session jsonl for this run dir. Sessions are stored under
+    ~/.claude/projects/<encoded-cwd>/<uuid>.jsonl ."""
+    project_dir_name = "-" + str(run_dir).strip("/").replace("/", "-")
+    session_dir = Path.home() / ".claude" / "projects" / project_dir_name
+    if not session_dir.exists():
+        return None
+    sessions = sorted(session_dir.glob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)
+    return sessions[0] if sessions else None
+
+
+def _detect_tool_call_loop(session_path: Path, threshold: int) -> str | None:
+    """Detect whether the most recent `threshold` distinct assistant turns all emit the
+    SAME single tool call. This is the failure mode where an OSS model gets stuck
+    re-running the same Bash/grep/etc. that returned nothing useful, with no recovery.
+
+    Returns a short description of the loop, or None.
+    """
+    if not session_path.exists():
+        return None
+    try:
+        text = session_path.read_text()
+    except OSError:
+        return None
+    seen_msg_ids: set[str] = set()
+    recent: list[tuple[str, str]] = []
+    for line in text.splitlines():
+        try:
+            d = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if d.get("type") != "assistant":
+            continue
+        msg = d.get("message", {}) or {}
+        mid = msg.get("id")
+        if not mid or mid in seen_msg_ids:
+            continue
+        seen_msg_ids.add(mid)
+        content = msg.get("content")
+        if not isinstance(content, list):
+            recent = []
+            continue
+        tcs = [b for b in content if isinstance(b, dict) and b.get("type") == "tool_use"]
+        if len(tcs) != 1:
+            recent = []  # break the streak — anything other than a single tool call resets
+            continue
+        tc = tcs[0]
+        sig = (
+            str(tc.get("name", "")),
+            json.dumps(tc.get("input", {}) or {}, sort_keys=True),
+        )
+        recent.append(sig)
+        if len(recent) > threshold:
+            recent.pop(0)
+    if len(recent) >= threshold and all(s == recent[0] for s in recent):
+        name, inp = recent[0]
+        return f"same tool call ({name}) repeated {threshold}+ times in a row: {inp[:160]}"
+    return None
+
+
 def run_regime(
-    regime: RegimeConfig, run_dir: Path, prompt: str, claude_timeout_s: int
+    regime: RegimeConfig,
+    run_dir: Path,
+    prompt: str,
+    claude_timeout_s: int,
+    *,
+    loop_threshold: int = 12,
+    loop_check_interval_s: float = 30.0,
 ) -> Result:
+    """Spawn `claude -p` for this regime in run_dir. While it runs, a watchdog thread
+    polls the claude session log and SIGTERMs the subprocess if the same tool call
+    repeats `loop_threshold` times in a row — see _detect_tool_call_loop. This caps
+    wasted-token spend on OSS-loop failure modes.
+    """
+    import threading
+
     env = os.environ.copy()
     if regime.proxy_port is not None:
         env["ANTHROPIC_BASE_URL"] = f"http://127.0.0.1:{regime.proxy_port}"
@@ -209,23 +282,70 @@ def run_regime(
     ]
     print(f"[{regime.name}] cwd={run_dir} proxy={regime.proxy_port or 'direct'}", flush=True)
     start = time.perf_counter()
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(run_dir),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        stdin=subprocess.DEVNULL,
+    )
+
+    loop_detected: list[str] = []
+    stop_watchdog = threading.Event()
+
+    def _watchdog():
+        """Poll the session log; if a loop is detected, SIGTERM the claude subprocess."""
+        while not stop_watchdog.wait(loop_check_interval_s):
+            if proc.poll() is not None:
+                return
+            session = _find_session_log(run_dir)
+            if not session:
+                continue
+            why = _detect_tool_call_loop(session, threshold=loop_threshold)
+            if why:
+                loop_detected.append(why)
+                print(f"[{regime.name}] WATCHDOG: aborting — {why}", flush=True)
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                return
+
+    watchdog_thread = threading.Thread(target=_watchdog, daemon=True)
+    watchdog_thread.start()
+
     try:
-        result = subprocess.run(
-            cmd,
-            cwd=str(run_dir),
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=claude_timeout_s,
-            stdin=subprocess.DEVNULL,
-        )
+        stdout, stderr = proc.communicate(timeout=claude_timeout_s)
+        rec.exit_code = proc.returncode
     except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.communicate()
         rec.wall_seconds = time.perf_counter() - start
         rec.error = f"claude -p timed out after {claude_timeout_s}s"
         rec.is_error = True
+        stop_watchdog.set()
         return rec
+    finally:
+        stop_watchdog.set()
+
     rec.wall_seconds = time.perf_counter() - start
-    rec.exit_code = result.returncode
+
+    if loop_detected:
+        rec.is_error = True
+        rec.error = f"watchdog aborted: {loop_detected[0]}"
+        return rec
+
+    # Repackage stdout/stderr for the existing parser path below.
+    class _CompletedProcessShim:
+        def __init__(self, returncode, stdout, stderr):
+            self.returncode = returncode
+            self.stdout = stdout
+            self.stderr = stderr
+
+    result = _CompletedProcessShim(rec.exit_code, stdout, stderr)
 
     raw = result.stdout.strip() or result.stderr.strip()
     if not raw:

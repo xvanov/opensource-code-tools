@@ -299,6 +299,23 @@ def summarize_artifacts(run_dir: Path) -> str:
     return f"{len(files)} files; top: " + ", ".join(str(f) for f in files[:8])
 
 
+def _zip_run_dir(run_dir: Path, dest: Path) -> Path:
+    """Zip a regime's run dir, stripping Python build droppings first. Returns dest path."""
+    import zipfile
+
+    if dest.exists():
+        dest.unlink()
+    with zipfile.ZipFile(dest, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for p in sorted(run_dir.rglob("*")):
+            if not p.is_file():
+                continue
+            rel = p.relative_to(run_dir)
+            if any(seg in str(rel) for seg in ("__pycache__/", ".pyc", ".git/", "node_modules/")):
+                continue
+            zf.write(p, arcname=rel)
+    return dest
+
+
 def _infer_model_from_session(run_dir: Path) -> str:
     """Read the most recent assistant message's model field from claude's session log."""
     project_dir_name = "-" + str(run_dir).strip("/").replace("/", "-")
@@ -478,6 +495,12 @@ def main() -> int:
     parser.add_argument(
         "--docker", action="store_true", help="Try `docker compose up` after each run."
     )
+    parser.add_argument(
+        "--zip-results",
+        action="store_true",
+        help="After each regime completes, strip __pycache__/.pyc, then zip the run dir to "
+        "<base>/<mode>.zip. The unzipped dir is left in place for inspection.",
+    )
     args = parser.parse_args()
 
     if not shutil.which("claude"):
@@ -507,13 +530,22 @@ def main() -> int:
                 )
                 transient_proxies.append(boot_force_tier_proxy(cfg.proxy_port, cfg.force_tier))
 
-        # Compose the prompt: tell Claude to read SPEC.md and build the project in CWD.
+        # Compose the prompt: tell Claude to read SPEC.md and build the project in CWD,
+        # with hard isolation so different regimes can't peek at each other's work.
         prompt = (
             "Read SPEC.md in the current directory and build the project it describes, in this "
             "directory. Use whatever stack you think is best subject to the spec's constraints. "
             "When you're done, the project must be runnable with `docker compose up` from this "
             "directory. Don't ask clarifying questions — make sensible defaults if anything is "
-            "ambiguous. Stop when the project is complete."
+            "ambiguous. Stop when the project is complete.\n\n"
+            "ISOLATION RULES (strict):\n"
+            "  * Do all your work strictly inside the current working directory.\n"
+            "  * Do NOT read from, write to, or list any path outside cwd. This includes "
+            "/home/k/, /tmp/, sibling directories, and any other location.\n"
+            "  * Do NOT reference, glance at, or copy from previous bake-off runs or other "
+            "regimes' output directories.\n"
+            "  * The only inputs you get are SPEC.md and whatever is in samples/.\n"
+            "  * The only outputs are files you create inside cwd."
         )
 
         results: list[Result] = []
@@ -530,6 +562,10 @@ def main() -> int:
                 r.docker_up = docker_smoke_test(run_dir, port=8000 + len(results))
             elif args.docker:
                 r.docker_up = "skipped (claude errored)"
+
+            if args.zip_results:
+                zip_path = _zip_run_dir(run_dir, base_dir / f"{name}.zip")
+                print(f"[{name}] zipped -> {zip_path}", flush=True)
             print(
                 f"  done: model={r.model or '?'} turns={r.num_turns} in={r.in_tokens} "
                 f"out={r.out_tokens} cost=${r.cost_usd:.4f} wall={r.wall_seconds:.0f}s "

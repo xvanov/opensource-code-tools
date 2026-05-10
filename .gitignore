@@ -19,3 +19,12 @@ logs/
 *.log
 .tier/
 captures/
+
+# real user fixtures (CSV exports etc.) — NEVER commit these. Bake-off run dirs live
+# at /home/k/bakeoff so they aren't in the repo, but the source-of-truth fixtures
+# directory is in here under scripts/specs/*_fixtures/ and must stay local.
+scripts/specs/*_fixtures/
+scripts/specs/*_samples/
+fixtures/
+*.csv
+!scripts/tasks/*.yaml

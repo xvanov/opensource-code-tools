@@ -165,7 +165,12 @@ def kill_proxy(proc: subprocess.Popen | None) -> None:
 # ───────────── single regime run ─────────────
 
 
-def prepare_run_dir(base_dir: Path, regime: RegimeConfig, spec_text: str) -> Path:
+def prepare_run_dir(
+    base_dir: Path,
+    regime: RegimeConfig,
+    spec_text: str,
+    fixtures_dir: Path | None = None,
+) -> Path:
     run_dir = base_dir / regime.name
     if run_dir.exists():
         shutil.rmtree(run_dir)
@@ -173,6 +178,13 @@ def prepare_run_dir(base_dir: Path, regime: RegimeConfig, spec_text: str) -> Pat
     (run_dir / "SPEC.md").write_text(spec_text)
     for filename, content in regime.skill_files.items():
         (run_dir / filename).write_text(content)
+    # Copy user-provided real fixture files (real CSV exports, etc.) into the run dir's
+    # `samples/` subfolder so each regime gets an identical copy. Spec references `samples/`.
+    if fixtures_dir is not None:
+        if not fixtures_dir.exists():
+            raise FileNotFoundError(f"--fixtures-dir not found: {fixtures_dir}")
+        dest = run_dir / "samples"
+        shutil.copytree(fixtures_dir, dest)
     return run_dir
 
 
@@ -457,6 +469,13 @@ def main() -> int:
         help="Per-regime timeout in seconds (default 40 min).",
     )
     parser.add_argument(
+        "--fixtures-dir",
+        default=None,
+        help="A directory of real input files (e.g. CSV exports) to copy into each run "
+        "dir's samples/ subfolder before claude starts. The spec references samples/. "
+        "Same files for every regime so the comparison is apples-to-apples.",
+    )
+    parser.add_argument(
         "--docker", action="store_true", help="Try `docker compose up` after each run."
     )
     args = parser.parse_args()
@@ -498,9 +517,13 @@ def main() -> int:
         )
 
         results: list[Result] = []
+        fixtures_dir = Path(args.fixtures_dir).resolve() if args.fixtures_dir else None
+        if fixtures_dir is not None:
+            print(f"[setup] fixtures from {fixtures_dir} will be copied into each run's samples/", flush=True)
+
         for name in args.regimes:
             cfg = REGIMES[name]
-            run_dir = prepare_run_dir(base_dir, cfg, spec_text)
+            run_dir = prepare_run_dir(base_dir, cfg, spec_text, fixtures_dir=fixtures_dir)
             r = run_regime(cfg, run_dir, prompt, args.claude_timeout)
             if args.docker and not r.is_error:
                 print(f"[{name}] docker compose up...", flush=True)

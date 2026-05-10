@@ -8,28 +8,44 @@ Signal precedence (first-match wins):
     1. TIER_FORCE_TIER env override                 → forced tier
     2. X-Tier override header (dev/debug)           → forced tier
     3. Image content present                        → frontier
-    4. Long context (>100k tokens)                  → frontier
-    5. First N user messages of a conversation      → frontier (planning bias)
-    6. Read-only tool palette + small context       → low
-    7. Default                                      → mid
+    4. **STUCK detection** (v0.11)                  → frontier  ← see below
+    5. Long context (>100k tokens)                  → frontier
+    6. First N user messages of a conversation      → frontier (planning bias)
+    7. Read-only tool palette + small context       → low
+    8. Default                                      → mid
+
+Stuck detection (v0.11)
+-----------------------
+The classifier scans the conversation history (request.messages) for patterns indicating the
+agent is stuck or in a deep-thinking moment that warrants frontier-grade reasoning. Any one
+firing routes the next response to frontier instead of mid:
+
+  * **Same tool call repeated N=5+ times in a row.** This is the canonical OSS-loop failure
+    we observed in the v0.10 router run (Qwen ran the same Bash grep against Venmo.html 421
+    times). The classifier sees the loop in the conversation history and escalates the
+    NEXT response to Opus, which can read the loop history and pivot.
+
+  * **Tool-error rate ≥ 70% over last 5 tool_results.** When most recent tool calls returned
+    `is_error: true`, the agent isn't making progress — give Opus the next turn to recover.
+
+  * **Deep thinking turn.** Last assistant turn produced ≥ 4000 characters of text and ZERO
+    tool calls — pure reasoning. Reasoning quality matters most here; route the follow-up
+    to Opus so the next move benefits from Opus's judgment.
+
+  * **No file writes in the last 8 assistant turns.** The agent has been thinking / reading /
+    bashing without producing any actual code. Likely stuck or going in circles. Bump up.
 
 Why no planning-keyword or sensitive-path rule by default
 ---------------------------------------------------------
 A real Claude Code request bundles a ~70K-token cached system prompt that contains the
 words "plan", "design", "review", "audit", "auth/", "security/", etc. natively as part
 of the agent's standing instructions. Scanning request text for those keywords therefore
-matched on EVERY call and dumped the whole router back into frontier — making "router"
-indistinguishable from "frontier_only" on real workloads. We replaced it with a conversation-
-position rule (param `first_n_user_messages_frontier`, default 3): the first N turns of a
-fresh agent session — which is when the agent reads the spec, makes a TodoWrite plan, and
-fixes its architecture — go to frontier. Subsequent execution turns go to mid. This gives the
-router a real, deterministic edge over pure-OSS without cratering on Claude Code system-prompt
-noise. The keyword and path rules are still wired up; they're just disabled by default. Pass
-non-empty `planning_keywords=` / `sensitive_paths=` to re-enable for narrow use cases (and
-note they only scan user-message content, not the system prompt).
+matched on EVERY call and dumped the whole router back into frontier. Replaced with the
+first-N-user-messages and stuck-detection rules above.
 """
 from __future__ import annotations
 
+import json
 import logging
 from dataclasses import dataclass
 from typing import Any
@@ -74,6 +90,26 @@ class Verdict:
     signals: dict[str, Any] | None = None
 
 
+@dataclass(frozen=True)
+class StuckDetectorConfig:
+    """Tunable thresholds for the stuck-pattern signals. Set any value to None or 0 to
+    disable that specific signal."""
+    same_tool_call_streak: int = 5
+    tool_error_window: int = 5
+    tool_error_threshold: float = 0.7  # 0.7 ⇒ ≥70% errored in the window
+    deep_thinking_chars: int = 4000  # asst-text length threshold for "deep thinking"
+    no_progress_turns: int = 8  # how many recent asst turns to inspect for write-tool absence
+
+    @classmethod
+    def disabled(cls) -> "StuckDetectorConfig":
+        return cls(
+            same_tool_call_streak=0,
+            tool_error_window=0,
+            deep_thinking_chars=0,
+            no_progress_turns=0,
+        )
+
+
 class Classifier:
     """Phase-1 rule-based classifier.
 
@@ -95,6 +131,8 @@ class Classifier:
         # bias). Subsequent execution turns route mid by default. N=3 keeps it cheap while
         # still giving Opus the planning + a couple of revision turns.
         first_n_user_messages_frontier: int = 3,
+        # Stuck-detection thresholds. See StuckDetectorConfig.
+        stuck: StuckDetectorConfig | None = None,
         force_tier: str | None = None,
     ) -> None:
         self._long_context_tokens = long_context_tokens
@@ -102,6 +140,7 @@ class Classifier:
         self._sensitive_paths = sensitive_paths
         self._planning_keywords = planning_keywords
         self._first_n_user_messages_frontier = max(0, int(first_n_user_messages_frontier))
+        self._stuck = stuck or StuckDetectorConfig()
         if force_tier and force_tier not in VALID_TIERS:
             raise ValueError(
                 f"force_tier={force_tier!r} not in {VALID_TIERS}; check TIER_FORCE_TIER env"
@@ -135,6 +174,19 @@ class Classifier:
         # 2. Vision content.
         if self._has_images(request):
             return Verdict(tier="frontier", reason="image content present")
+
+        # 2.5. Stuck-pattern detection. This is the highest-leverage rule — when the OSS
+        # path gets into a tool-call loop or stops producing artifacts, the next request
+        # gets routed to frontier so Opus can pivot. Signals catch loops, tool-error
+        # streaks, deep-thinking turns, and no-progress streaks.
+        stuck_reason = self._detect_stuck(request)
+        if stuck_reason:
+            return Verdict(
+                tier="frontier",
+                reason=f"escalating from stuck pattern: {stuck_reason}",
+                confidence=0.95,
+                signals=signals | {"stuck_reason": stuck_reason},
+            )
 
         # 3 & 4. Sensitive-paths and planning-keyword rules (DISABLED by default — see
         # module docstring). When configured, scan ONLY user-message text to avoid being
@@ -209,6 +261,119 @@ class Classifier:
         )
 
     # ───────────── helpers ─────────────
+
+    # ───────────── stuck detection ─────────────
+
+    def _detect_stuck(self, request: dict[str, Any]) -> str | None:
+        """Inspect conversation history for patterns indicating the agent is stuck or in
+        a deep-thinking moment. Returns a short reason string (for Verdict.reason) or
+        None if nothing fires.
+
+        Cheap O(N) walk over the request's messages. We only look at the tail.
+        """
+        msgs = request.get("messages") or []
+        if not msgs:
+            return None
+
+        # ── Signal 1: same tool call repeated N times in a row (the v0.10 Venmo loop) ──
+        if self._stuck.same_tool_call_streak > 0:
+            asst_calls: list[tuple[str, str] | None] = []
+            for m in msgs:
+                if m.get("role") != "assistant":
+                    continue
+                content = m.get("content")
+                if not isinstance(content, list):
+                    asst_calls.append(None)
+                    continue
+                tcs = [
+                    b for b in content
+                    if isinstance(b, dict) and b.get("type") == "tool_use"
+                ]
+                if len(tcs) == 1:
+                    tc = tcs[0]
+                    asst_calls.append((
+                        str(tc.get("name", "")),
+                        json.dumps(tc.get("input") or {}, sort_keys=True),
+                    ))
+                else:
+                    asst_calls.append(None)  # any non-singleton-tool turn breaks the streak
+            n = self._stuck.same_tool_call_streak
+            if len(asst_calls) >= n:
+                tail = asst_calls[-n:]
+                if all(c is not None for c in tail) and all(c == tail[0] for c in tail):
+                    name = tail[0][0]
+                    return f"same tool call ({name}) repeated {n}× in a row"
+
+        # ── Signal 2: high tool-error rate in the recent window ──
+        if self._stuck.tool_error_window > 0:
+            recent_results = []
+            for m in msgs:
+                if m.get("role") != "user":
+                    continue
+                content = m.get("content")
+                if isinstance(content, list):
+                    for b in content:
+                        if isinstance(b, dict) and b.get("type") == "tool_result":
+                            recent_results.append(bool(b.get("is_error")))
+            window = self._stuck.tool_error_window
+            if len(recent_results) >= window:
+                tail = recent_results[-window:]
+                err_rate = sum(tail) / len(tail)
+                if err_rate >= self._stuck.tool_error_threshold:
+                    return (
+                        f"high tool-error rate "
+                        f"({sum(tail)}/{window} = {err_rate:.0%}) in recent calls"
+                    )
+
+        # ── Signal 3: deep-thinking turn (long text, no tool calls) ──
+        if self._stuck.deep_thinking_chars > 0:
+            for m in reversed(msgs):
+                if m.get("role") != "assistant":
+                    continue
+                content = m.get("content")
+                if not isinstance(content, list):
+                    break
+                text_chars = sum(
+                    len(b.get("text", ""))
+                    for b in content
+                    if isinstance(b, dict) and b.get("type") == "text"
+                )
+                has_tools = any(
+                    isinstance(b, dict) and b.get("type") == "tool_use"
+                    for b in content
+                )
+                if not has_tools and text_chars >= self._stuck.deep_thinking_chars:
+                    return (
+                        f"deep-thinking turn "
+                        f"({text_chars} chars text, no tool calls)"
+                    )
+                break  # only inspect the most recent assistant turn
+
+        # ── Signal 4: no file-writes in last K assistant turns (no progress) ──
+        if self._stuck.no_progress_turns > 0:
+            write_tools = {"Write", "Edit", "MultiEdit", "NotebookEdit"}
+            seen_asst = 0
+            saw_write = False
+            for m in reversed(msgs):
+                if m.get("role") != "assistant":
+                    continue
+                seen_asst += 1
+                content = m.get("content")
+                if isinstance(content, list):
+                    for b in content:
+                        if (
+                            isinstance(b, dict)
+                            and b.get("type") == "tool_use"
+                            and b.get("name") in write_tools
+                        ):
+                            saw_write = True
+                            break
+                if saw_write or seen_asst >= self._stuck.no_progress_turns:
+                    break
+            if seen_asst >= self._stuck.no_progress_turns and not saw_write:
+                return f"no file writes in last {seen_asst} assistant turns"
+
+        return None
 
     def _has_images(self, request: dict[str, Any]) -> bool:
         for m in request.get("messages", []) or []:

@@ -88,12 +88,17 @@ class RegimeConfig:
 
 
 REGIMES: dict[str, RegimeConfig] = {
-    "frontier_only": RegimeConfig("frontier_only", proxy_port=None),
+    # frontier_only: dedicated force-tier=frontier proxy on :9102 so that calls go through
+    # OUR proxy (instead of direct to api.anthropic.com). This way we capture rate-limit
+    # headers per call and accumulate subscription-rate samples — without that path,
+    # frontier calls wouldn't show up in `tier subscription-rate` at all.
+    "frontier_only": RegimeConfig("frontier_only", proxy_port=9102, force_tier="frontier"),
     "router": RegimeConfig("router", proxy_port=9000),
     "pure_oss": RegimeConfig("pure_oss", proxy_port=9101, force_tier="mid"),
     "caveman": RegimeConfig(
         "caveman",
-        proxy_port=None,
+        proxy_port=9103,
+        force_tier="frontier",
         skill_files={"CLAUDE.md": CAVEMAN_SKILL},
     ),
 }

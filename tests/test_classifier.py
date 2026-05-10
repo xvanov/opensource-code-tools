@@ -80,6 +80,118 @@ def test_sensitive_path_only_fires_when_configured() -> None:
     assert v_opt_in.tier == "frontier"
 
 
+def test_stuck_same_tool_call_streak_escalates() -> None:
+    """The v0.10 Venmo-loop case: 5 identical Bash calls in a row → escalate to frontier."""
+    from tier.classifier import StuckDetectorConfig
+
+    same_bash = {
+        "type": "tool_use",
+        "id": "toolu_x",
+        "name": "Bash",
+        "input": {"command": "grep foo bar.html"},
+    }
+    msgs = [_msg("u1")]
+    for _ in range(5):
+        msgs.append({"role": "assistant", "content": [same_bash]})
+        msgs.append({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_x", "content": ""}]})
+
+    c = Classifier(first_n_user_messages_frontier=0, stuck=StuckDetectorConfig(same_tool_call_streak=5))
+    v = c.classify({"messages": msgs})
+    assert v.tier == "frontier"
+    assert "same tool call" in v.reason
+    assert "Bash" in v.reason
+
+
+def test_stuck_same_tool_call_streak_broken_by_different_input() -> None:
+    """If the inputs differ (even slightly), it's not a loop."""
+    from tier.classifier import StuckDetectorConfig
+
+    msgs = [_msg("u1")]
+    for i in range(5):
+        msgs.append({"role": "assistant", "content": [{
+            "type": "tool_use", "id": f"t{i}", "name": "Bash",
+            "input": {"command": f"echo {i}"},  # different each time
+        }]})
+        msgs.append({"role": "user", "content": [{"type": "tool_result", "tool_use_id": f"t{i}", "content": ""}]})
+    c = Classifier(first_n_user_messages_frontier=0, stuck=StuckDetectorConfig(same_tool_call_streak=5))
+    v = c.classify({"messages": msgs})
+    assert v.tier != "frontier" or "same tool call" not in v.reason
+
+
+def test_stuck_high_tool_error_rate_escalates() -> None:
+    """4 of 5 recent tool_results are errors → escalate."""
+    from tier.classifier import StuckDetectorConfig
+
+    msgs = [_msg("u1")]
+    for i, is_err in enumerate([True, True, False, True, True]):
+        msgs.append({"role": "assistant", "content": [{
+            "type": "tool_use", "id": f"t{i}", "name": "Bash", "input": {"command": f"x{i}"}
+        }]})
+        msgs.append({"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": f"t{i}", "content": "err", "is_error": is_err}
+        ]})
+    c = Classifier(first_n_user_messages_frontier=0, stuck=StuckDetectorConfig(
+        tool_error_window=5, tool_error_threshold=0.7
+    ))
+    v = c.classify({"messages": msgs})
+    assert v.tier == "frontier"
+    assert "tool-error rate" in v.reason
+
+
+def test_stuck_deep_thinking_turn_escalates() -> None:
+    """Last assistant turn was a long text dump with no tool calls → escalate."""
+    from tier.classifier import StuckDetectorConfig
+
+    long_text = "x" * 5000
+    msgs = [
+        _msg("u1"),
+        {"role": "assistant", "content": [{"type": "text", "text": long_text}]},
+        _msg("u2"),
+    ]
+    # First-N rule would also fire on this, so test with first_n=0 to isolate the stuck rule
+    c = Classifier(first_n_user_messages_frontier=0, stuck=StuckDetectorConfig(deep_thinking_chars=4000))
+    v = c.classify({"messages": msgs})
+    assert v.tier == "frontier"
+    assert "deep-thinking" in v.reason
+
+
+def test_stuck_no_progress_escalates() -> None:
+    """8 assistant turns with no Write/Edit calls → escalate."""
+    from tier.classifier import StuckDetectorConfig
+
+    msgs = [_msg("u1")]
+    for i in range(8):
+        # Bash and Read only — no Write/Edit
+        msgs.append({"role": "assistant", "content": [{
+            "type": "tool_use", "id": f"t{i}", "name": "Bash", "input": {"command": f"x{i}"}
+        }]})
+        msgs.append({"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": f"t{i}", "content": "ok"}
+        ]})
+    c = Classifier(first_n_user_messages_frontier=0, stuck=StuckDetectorConfig(
+        same_tool_call_streak=0,  # disable streak to isolate the no-progress signal
+        no_progress_turns=8,
+    ))
+    v = c.classify({"messages": msgs})
+    assert v.tier == "frontier"
+    assert "no file writes" in v.reason
+
+
+def test_stuck_disabled_when_config_zeroed() -> None:
+    """Passing all zero thresholds disables stuck detection entirely."""
+    from tier.classifier import StuckDetectorConfig
+
+    same_bash = {"type": "tool_use", "id": "t", "name": "Bash", "input": {"command": "x"}}
+    msgs = [_msg("u1")]
+    for _ in range(20):
+        msgs.append({"role": "assistant", "content": [same_bash]})
+        msgs.append({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t", "content": ""}]})
+    c = Classifier(first_n_user_messages_frontier=0, stuck=StuckDetectorConfig.disabled())
+    v = c.classify({"messages": msgs})
+    # Without the stuck rule, we fall through to the default (mid).
+    assert v.tier == "mid"
+
+
 def test_first_n_user_messages_routes_frontier() -> None:
     """The replacement for planning-keyword routing: first N user messages of a fresh
     conversation route to frontier (planning bias), then to mid (execution)."""

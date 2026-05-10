@@ -72,9 +72,12 @@ def settings(config_path: Path, tmp_path: Path) -> Settings:
         tier_config=config_path,
         # Tests assume per-call default routing; disable the planning-bias rule that
         # routes the first N user messages to frontier — those have their own dedicated
-        # tests in test_classifier.py.
+        # tests in test_classifier.py. Also disable stuck detection — its tests live in
+        # test_classifier.py too.
         tier_first_n_user_messages_frontier=0,
     )
+
+
 
 
 @pytest.fixture

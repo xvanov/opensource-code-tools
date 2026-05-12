@@ -196,7 +196,7 @@ def prepare_run_dir(
 def _find_session_log(run_dir: Path) -> Path | None:
     """Find the claude session jsonl for this run dir. Sessions are stored under
     ~/.claude/projects/<encoded-cwd>/<uuid>.jsonl ."""
-    project_dir_name = "-" + str(run_dir).strip("/").replace("/", "-")
+    project_dir_name = "-" + str(run_dir).strip("/").replace("/", "-").replace("_", "-")
     session_dir = Path.home() / ".claude" / "projects" / project_dir_name
     if not session_dir.exists():
         return None
@@ -471,7 +471,7 @@ def _zip_run_dir(run_dir: Path, dest: Path) -> Path:
 
 def _infer_model_from_session(run_dir: Path) -> str:
     """Read the most recent assistant message's model field from claude's session log."""
-    project_dir_name = "-" + str(run_dir).strip("/").replace("/", "-")
+    project_dir_name = "-" + str(run_dir).strip("/").replace("/", "-").replace("_", "-")
     session_dir = Path.home() / ".claude" / "projects" / project_dir_name
     if not session_dir.exists():
         return ""

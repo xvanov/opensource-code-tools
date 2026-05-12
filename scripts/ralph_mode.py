@@ -278,7 +278,7 @@ def _latest_git_commit(run_dir: Path) -> tuple[str, str]:
 
 def _list_session_jsonls(run_dir: Path) -> list[Path]:
     """Return all claude session jsonls associated with this run dir, oldest first."""
-    project_dir_name = "-" + str(run_dir).strip("/").replace("/", "-")
+    project_dir_name = "-" + str(run_dir).strip("/").replace("/", "-").replace("_", "-")
     session_dir = Path.home() / ".claude" / "projects" / project_dir_name
     if not session_dir.exists():
         return []

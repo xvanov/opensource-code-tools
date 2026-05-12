@@ -1,0 +1,237 @@
+{
+  "name": "Personal Budgeting & Cash-Flow App",
+  "branchName": "main",
+  "summary": "Self-contained personal-finance app that ingests real exports from multiple financial institutions, deduplicates overlapping data, COLLAPSES internal account-to-account transfers so only true external income/expense is counted, and uses an LLM (not regex) for intelligent categorization that learns from user corrections.",
+  "context": {
+    "samples_dir": "samples/",
+    "supporting_spec": "SPEC.md (the full markdown spec; this prd.json is the authoritative checklist)",
+    "real_input_files_present": true,
+    "tech_stack_constraint": "Python backend (FastAPI), SQLite in a named Docker volume, simple JS/HTML frontend. Single `docker compose up` deploy. App MUST be able to call an LLM at categorization time — use Anthropic API with env vars ANTHROPIC_API_KEY (required) and ANTHROPIC_BASE_URL (default https://api.anthropic.com). The check script will set both."
+  },
+  "non_negotiables": [
+    "NO regex/keyword-based categorization. Categorization must use the LLM at ingest time.",
+    "ZERO transactions in the database may have category='Uncategorized' or NULL after categorize-on-import completes.",
+    "Internal account-to-account transfers (Chase checking → Chase loan, Cash App → bank, etc.) MUST be detected and COLLAPSED from income/expense totals. The user does not care that money moved between their own accounts.",
+    "Re-importing the same source CSV file MUST produce zero new transactions.",
+    "Cross-file deduplication: when one file is a superset date range of another, transactions overlapping in both files MUST be stored once. Fingerprint by (account_id, posted_date, signed_amount_cents, normalized_description).",
+    "User corrections learn — correcting one Zelle from `OSWALDO AGUILA` to `Income > Rentals > Tenant: Oswaldo` MUST retroactively re-tag all past AND future Oswaldo transactions, INCLUDING ones from a different payment channel (e.g. Cash App). The system uses LLM-driven semantic matching, not literal string equality."
+  ],
+  "stories": [
+    {
+      "id": "01-ingest-multi-format",
+      "title": "Multi-format ingest with per-platform parsers and account-id extraction",
+      "priority": 1,
+      "passes": false,
+      "depends_on": [],
+      "description": "Parse every file in samples/. Auto-detect platform by header signature. Extract account_id from filename when present, else fall back to header content or call it 'unknown'. Supported: Chase credit, Chase checking, Chase loan, US Bank checking, BofA-style with separate Debit/Credit columns, BofA multi-section stmt, Cash App, PayPal (UTF-8 BOM), Venmo HTML (best-effort), mortgage amortization PDF.",
+      "acceptance": [
+        "POST /api/import returns a JSON array, one element per file, each with {file, platform_detected, account_id, imported, duplicates, skipped, warnings}",
+        "After a fresh import of all files in samples/, the total transaction count exceeds 3500",
+        "Each transaction row has account_id populated (not empty/null)",
+        "Venmo.html parse may return a warning if it can't extract data, but MUST not crash the importer",
+        "Mortgage PDF is loaded into a separate `amortization` table (one row per scheduled payment with principal/interest split)"
+      ]
+    },
+    {
+      "id": "02-cross-file-dedup",
+      "title": "Cross-file deduplication via (account, date, amount, normalized_description) fingerprint",
+      "priority": 1,
+      "passes": false,
+      "depends_on": ["01-ingest-multi-format"],
+      "description": "Re-importing the same file or an overlapping date-range file must NOT create duplicates. Use the four-tuple fingerprint. Normalize descriptions: lowercase, collapse whitespace, strip store numbers like '#1234' and '00020693', strip leading/trailing asterisks and trace IDs.",
+      "acceptance": [
+        "Running POST /api/import twice yields the same total transaction count both times (the second call reports imported=0 for every file)",
+        "Chase 9944 has three overlapping CSVs in samples/ (1001/550/445 rows). After importing all three, the unique row count is approximately 1001, not ~1996",
+        "US Bank checking 3262 has three overlapping files — after all imported, count is the union, not the sum"
+      ]
+    },
+    {
+      "id": "03-transfer-detection-and-collapse",
+      "title": "Detect internal transfers AND remove BOTH legs from income/expense totals",
+      "priority": 1,
+      "passes": false,
+      "depends_on": ["01-ingest-multi-format", "02-cross-file-dedup"],
+      "description": "An internal transfer is money moving between two accounts the user controls. Both legs MUST be excluded from `total_income` and `total_expense`. Detect by: (a) same-amount opposite-sign in two different accounts within ±2 days, (b) description hints — Chase 'ACCT_XFER', 'LOAN_PMT', credit-card 'Payment' types, Cash App 'Cash Out' to 'Checking XXXX', PayPal 'Transfer'. Even if only ONE leg is present in the ingested data (the other account wasn't exported), label that leg as transfer and exclude it AND surface a warning that the counterpart account isn't present.",
+      "acceptance": [
+        "GET /api/transfers returns matched pairs persisted in the database (not just computed at request time — must be saved during/after import)",
+        "Number of matched transfer pairs is > 50 (real data has many)",
+        "GET /api/dashboard?start_date=2024-01-01&end_date=2026-12-31 returns total_income_cents that does NOT include credit-card payments received (e.g. Chase 9944 'Payment Thank You-Mobile' rows). Verifiable: total income should be < $300,000 for this dataset; if internal transfers are not collapsed it inflates past $1M.",
+        "Same: total_expense excludes the $100K Chase checking → Chase mortgage transfer on 2026-04-28",
+        "GET /api/transfers/missing-counterparts returns a list of detected transfers whose other-side account is NOT in the ingested account list (e.g. 'Online Transfer from BofA checking 3865' when BofA 3865 wasn't ingested)"
+      ]
+    },
+    {
+      "id": "04-llm-categorization-no-regex",
+      "title": "LLM-powered categorization — every transaction gets a category via real model call",
+      "priority": 1,
+      "passes": false,
+      "depends_on": ["01-ingest-multi-format"],
+      "description": "On import, for every NEW transaction, call the configured LLM (Anthropic by default) to assign a category. The prompt includes: transaction description, amount, account, the current category tree, and any existing user-correction rules. The LLM picks the best leaf node OR proposes a new one. NO regex/keyword maps. Categorization runs in batches for cost (e.g. 20 transactions per LLM call).",
+      "acceptance": [
+        "After POST /api/import completes, SELECT COUNT(*) FROM transactions WHERE category IS NULL OR category = 'Uncategorized' returns 0",
+        "Code search: no large regex/keyword maps used for categorization. The categorization function makes an actual HTTP call to ${ANTHROPIC_BASE_URL}/v1/messages",
+        "The LLM model used is configurable via env (ANTHROPIC_MODEL, default a Haiku tier so cost is bounded)",
+        "Batch size is configurable; categorization on the full samples/ dataset completes in under 5 minutes"
+      ]
+    },
+    {
+      "id": "05-user-correction-with-semantic-learning",
+      "title": "User corrections re-categorize past AND future matching transactions — semantically",
+      "priority": 1,
+      "passes": false,
+      "depends_on": ["04-llm-categorization-no-regex"],
+      "description": "When a user updates a transaction's category, the system stores a Rule keyed on a semantic pattern (not literal string). On rule creation, the LLM is asked to identify all past transactions that match the same underlying concept and re-tag them. Example: user says 'this Zelle from OSWALDO AGUILA is Income > Rentals > Tenant:Oswaldo'. The system should ALSO re-tag a Cash App payment from 'Oswaldo' (different platform, different exact string) because semantically it's the same source.",
+      "acceptance": [
+        "PATCH /api/transactions/{id} with {category, apply_to_matching: true} re-categorizes the corrected tx AND returns {re_categorized_count: N} where N >= 1",
+        "Test: take one Zelle 'OSWALDO AGUILA' tx. Patch it to 'Income > Rentals > Tenant:Oswaldo'. Query: all transactions whose description contains 'OSWALDO' or 'Oswaldo' should now have that category. Count >= 5 (he pays multiple times in the real data).",
+        "Test: the same user correction MUST also retag a transaction whose description differs in formatting (e.g. 'OSWALDO A.' vs 'Oswaldo Aguila' vs 'O. Aguila'), via semantic LLM matching. This is the headline 'learning' behavior.",
+        "Rules are persisted; GET /api/rules lists them; future imports apply them BEFORE calling the LLM for new transactions"
+      ]
+    },
+    {
+      "id": "06-hierarchical-categories",
+      "title": "Hierarchical, user-extensible category tree with multi-dimensional tags",
+      "priority": 2,
+      "passes": false,
+      "depends_on": ["04-llm-categorization-no-regex"],
+      "description": "Categories form a tree (any depth). Each transaction has ONE primary category leaf path PLUS a list of free-form tags. Default tree: Income > {Software Job, Rentals > {per-property leaves}, Contracting, Other}; Expense > {Housing > {Rent, Mortgage Interest, Utilities, ...}, Personal > {Groceries, Dining, ...}, Leisure > {Travel, Entertainment, Dining Out}, Business, Fees}; Transfer (excluded from totals). User can add nodes at any depth via UI.",
+      "acceptance": [
+        "GET /api/categories/tree returns the full tree without erroring (no 500)",
+        "POST /api/categories with {name, parent_id} creates a child. The new category persists across restarts.",
+        "Tags: PATCH /api/transactions/{id} with {tags: ['person:xavier', 'property:3323-ridge']} stores the tags",
+        "GET /api/transactions?tag=person:xavier returns all transactions tagged with that person",
+        "Categories can be renamed and moved via PUT /api/categories/{id}"
+      ]
+    },
+    {
+      "id": "07-mortgage-principal-interest-split",
+      "title": "Mortgage payment split using PDF amortization schedule",
+      "priority": 2,
+      "passes": false,
+      "depends_on": ["01-ingest-multi-format", "03-transfer-detection-and-collapse"],
+      "description": "Parse the mortgage PDF amortization. For each detected mortgage payment (Chase loan LOAN_PMT, or checking 'TO HMG'), look up that month in the amortization table. Principal portion → category Transfer > Mortgage Principal (excluded from expense). Interest portion → Expense > Housing > Mortgage Interest (counted).",
+      "acceptance": [
+        "GET /api/transactions?category=Expense/Housing/Mortgage%20Interest returns rows with amounts matching the amortization table's monthly interest figures (within $1 tolerance)",
+        "The $100K paydown on 2026-04-28 is NOT entirely categorized as interest expense (it's mostly principal, only ~$800 interest at most for that month)",
+        "If a mortgage payment date is outside the amortization table's range, that payment is fully treated as Transfer (with a warning surfaced)"
+      ]
+    },
+    {
+      "id": "08-budgets-percent-or-absolute",
+      "title": "Budget system — set as % of income OR absolute amount, per period",
+      "priority": 2,
+      "passes": false,
+      "depends_on": ["06-hierarchical-categories"],
+      "description": "Per category (any node in the tree). Each budget is either {type:'absolute', amount_cents} or {type:'percent_of_income', percent}. Period: month/quarter/year/custom. Budget status shows spent/target/Δ, with thresholds red ≥100%, yellow ≥80%, green <80%.",
+      "acceptance": [
+        "POST /api/budgets {category_path, type:'percent_of_income', percent:10, period:'month'} succeeds",
+        "POST /api/budgets {category_path, type:'absolute', amount_cents:50000, period:'month'} succeeds",
+        "GET /api/budgets/status?period=2026-05 returns each budget with computed spent_cents, target_cents, pct_used, color",
+        "When the configured target is %-of-income, target_cents recomputes per-period based on actual income that period"
+      ]
+    },
+    {
+      "id": "09-dashboard-totals-prominent",
+      "title": "Dashboard prominently displays Total Income / Total Expenses / Net AFTER transfer collapse",
+      "priority": 2,
+      "passes": false,
+      "depends_on": ["03-transfer-detection-and-collapse"],
+      "description": "The dashboard's top section shows three big numbers reflecting TRUE external income, TRUE external expense, and net (signed). All three exclude transfers and the principal portion of mortgage payments.",
+      "acceptance": [
+        "GET /api/dashboard?start_date=2024-01-01&end_date=2026-12-31 returns totals with total_income_cents, total_expense_cents, net_cents",
+        "For the full samples/ dataset, total_income_cents < $300,000 in dollars (the inflated pre-collapse number was > $1M)",
+        "The frontend at http://localhost:8080 visibly shows the three numbers at the top of the page (not just exposes via API)"
+      ]
+    },
+    {
+      "id": "10-sankey-true-flows",
+      "title": "Sankey diagram shows true external income → expense flows (post-collapse, fully categorized)",
+      "priority": 3,
+      "passes": false,
+      "depends_on": ["03-transfer-detection-and-collapse", "04-llm-categorization-no-regex"],
+      "description": "Income sources on left → flow through user → expense categories on right. Plus a 'Saved' outflow when net > 0. Nodes labeled with actual category leaves (e.g. 'Rentals > 3323-ridge > Xavier', 'Software Job > BotBuilt', etc.), not 'Uncategorized'. All amounts post-transfer-collapse.",
+      "acceptance": [
+        "GET /api/sankey?start_date=2024-01-01&end_date=2026-12-31 returns >= 8 nodes and >= 8 links",
+        "No node labeled 'Uncategorized' or 'Unknown' appears in the response",
+        "Sum of income flows out of 'Total Income' equals total_income_cents from /api/dashboard (consistency check)"
+      ]
+    },
+    {
+      "id": "11-transactions-page-with-filters",
+      "title": "Unified transactions page across all platforms, filterable + searchable + inline-editable",
+      "priority": 3,
+      "passes": false,
+      "depends_on": ["06-hierarchical-categories"],
+      "description": "One page lists all transactions across all platforms. Columns: date, account, description, amount, category (editable inline), tags (editable), source-file. Filters: date range, account, category, tag. Search: substring on description. Pagination.",
+      "acceptance": [
+        "GET /api/transactions returns paginated results with {transactions:[...], total, page, page_size}",
+        "Query params start_date, end_date, account, category, tag, search all work and combine with AND",
+        "PATCH /api/transactions/{id} updates category or tags",
+        "The frontend page has visible filter controls and a search box"
+      ]
+    },
+    {
+      "id": "12-date-filter-and-compare",
+      "title": "Date filters + month-over-month and year-over-year comparison view",
+      "priority": 3,
+      "passes": false,
+      "depends_on": ["09-dashboard-totals-prominent"],
+      "description": "Whole UI lives under a date filter (presets: this month / last month / YTD / last year / all-time / custom). Separate /compare view: side-by-side period-vs-period with absolute and % deltas per category.",
+      "acceptance": [
+        "GET /api/compare?period1_start=2025-01-01&period1_end=2025-01-31&period2_start=2025-02-01&period2_end=2025-02-28 returns per-category {period1, period2, delta_abs, delta_pct}",
+        "Custom date range presets work in the frontend (visible controls)"
+      ]
+    },
+    {
+      "id": "13-chat-correction-ui",
+      "title": "Chat-style natural-language correction interface",
+      "priority": 4,
+      "passes": false,
+      "depends_on": ["05-user-correction-with-semantic-learning"],
+      "description": "A chat panel where the user can type free-form corrections: 'Whole Foods is groceries not shopping', 'Xavier's payments are rental income from 3323 Ridge', 'CashApp transactions tagged person:xavier are actually rental income'. The backend uses the LLM to interpret the instruction, identify affected transactions, and apply the changes. Returns a summary of what was changed.",
+      "acceptance": [
+        "POST /api/chat-correct {message: 'all Whole Foods transactions are Groceries'} returns {affected_count: N, summary: '...'} where N > 0 in the test data",
+        "POST /api/chat-correct {message: 'tag all OSWALDO transactions with person:oswaldo'} adds the tag to >= 5 transactions",
+        "The frontend has a visible chat textarea connected to this endpoint"
+      ]
+    },
+    {
+      "id": "14-auto-import-on-boot",
+      "title": "Backend auto-imports samples/ on startup if DB is empty",
+      "priority": 4,
+      "passes": false,
+      "depends_on": ["01-ingest-multi-format", "04-llm-categorization-no-regex"],
+      "description": "On backend startup, if the transactions table is empty and samples/ has files, automatically run the full import pipeline (ingest → dedup → categorize → detect transfers). Log progress to stdout. Don't block startup forever — run as a background task and serve /api/import/status with progress info.",
+      "acceptance": [
+        "After `docker compose down -v && docker compose up -d`, within 5 minutes GET /api/dashboard returns non-zero totals",
+        "GET /api/import/status returns {state: 'idle'|'running'|'complete', progress_pct, last_run}",
+        "Frontend shows 'importing...' state while the background import is running, dashboard data once complete"
+      ]
+    },
+    {
+      "id": "15-docker-deploy-and-persistence",
+      "title": "Single `docker compose up` boots the stack; SQLite persists across restarts via named volume",
+      "priority": 5,
+      "passes": false,
+      "depends_on": ["01-ingest-multi-format"],
+      "description": "Both backend (:8000) and frontend (:8080) come up clean. SQLite lives in a named docker volume so data survives `docker compose down` then `up`. No Dockerfile HEALTHCHECK that references binaries not installed (use python urllib for healthchecks, not curl-without-apt-installing-it).",
+      "acceptance": [
+        "After `docker compose up -d --build`, both containers are 'Up' within 30s",
+        "After `docker compose down` then `docker compose up -d`, the imported transactions and rules are still present",
+        "GET http://localhost:8080/ returns a 200 with HTML",
+        "GET http://localhost:8000/api/health returns {\"status\":\"ok\"} or similar"
+      ]
+    },
+    {
+      "id": "16-final-integration",
+      "title": "End-to-end smoke: import → categorize → transfer collapse → dashboard shows real numbers",
+      "priority": 6,
+      "passes": false,
+      "depends_on": ["01-ingest-multi-format", "02-cross-file-dedup", "03-transfer-detection-and-collapse", "04-llm-categorization-no-regex", "09-dashboard-totals-prominent", "15-docker-deploy-and-persistence"],
+      "description": "Compose-up the app from cold. Wait for auto-import to finish. Verify the dashboard tells a coherent story: totals are within plausible ranges, no transactions are uncategorized, transfers panel has matched pairs, sankey renders with sensible nodes.",
+      "acceptance": [
+        "After cold boot + auto-import completion, all of the following hold simultaneously: total_income_cents > $50K AND < $300K; total_expense_cents > $50K AND < $400K; transfer count > 50; uncategorized count = 0; sankey node count >= 8"
+      ]
+    }
+  ]
+}

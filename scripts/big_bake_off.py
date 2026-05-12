@@ -654,11 +654,62 @@ def main() -> int:
         help="After each regime completes, strip __pycache__/.pyc, then zip the run dir to "
         "<base>/<mode>.zip. The unzipped dir is left in place for inspection.",
     )
+    # Ralph-mode flags
+    parser.add_argument(
+        "--ralph",
+        action="store_true",
+        help="Run each regime as a ralph-loop instead of a single-shot build. Requires "
+        "--prd and --check-script. Each regime gets its own scaffolded git repo and "
+        "claude -p is spawned repeatedly until prd.json stories all pass.",
+    )
+    parser.add_argument(
+        "--prd",
+        default=None,
+        help="Path to a ralph-format prd.json. Required with --ralph.",
+    )
+    parser.add_argument(
+        "--check-script",
+        default=None,
+        help="Path to the project quality-check bash script (executable). Copied into each "
+        "ralph run dir as `budgeting_app_check.sh`. Required with --ralph.",
+    )
+    parser.add_argument(
+        "--max-iterations",
+        type=int,
+        default=12,
+        help="Maximum ralph iterations per regime before giving up (default 12).",
+    )
+    parser.add_argument(
+        "--max-wall-per-regime",
+        type=int,
+        default=7200,
+        help="Maximum cumulative wall seconds per regime in ralph mode (default 7200 = 2h).",
+    )
+    parser.add_argument(
+        "--stall-iterations",
+        type=int,
+        default=4,
+        help="Abort a regime's ralph loop if this many consecutive iterations pass with no "
+        "new stories marked passes=true (default 4).",
+    )
     args = parser.parse_args()
 
     if not shutil.which("claude"):
         print("claude binary not on PATH", file=sys.stderr)
         return 2
+
+    if args.ralph:
+        if not args.prd or not args.check_script:
+            print("--ralph requires both --prd and --check-script", file=sys.stderr)
+            return 2
+        prd_path = Path(args.prd).resolve()
+        check_script_path = Path(args.check_script).resolve()
+        if not prd_path.exists():
+            print(f"--prd file not found: {prd_path}", file=sys.stderr)
+            return 2
+        if not check_script_path.exists():
+            print(f"--check-script not found: {check_script_path}", file=sys.stderr)
+            return 2
 
     spec_path = Path(args.spec).resolve()
     if not spec_path.exists():
@@ -705,6 +756,55 @@ def main() -> int:
         fixtures_dir = Path(args.fixtures_dir).resolve() if args.fixtures_dir else None
         if fixtures_dir is not None:
             print(f"[setup] fixtures from {fixtures_dir} will be copied into each run's samples/", flush=True)
+
+        # Ralph mode dispatches to the iteration loop instead of single-shot.
+        if args.ralph:
+            import ralph_mode  # local import to keep single-shot path free of overhead
+
+            ralph_results: list[ralph_mode.RalphRunResult] = []
+            for i, name in enumerate(args.regimes):
+                cfg = REGIMES[name]
+                archived = _archive_previous_regimes(base_dir, args.regimes, i)
+                for d in archived:
+                    print(f"[setup] archived previous run -> {d}", flush=True)
+                run_dir = ralph_mode.prepare_ralph_run_dir(
+                    base_dir,
+                    regime_name=cfg.name,
+                    spec_md_path=spec_path,
+                    prd_json_path=prd_path,
+                    check_script_path=check_script_path,
+                    fixtures_dir=fixtures_dir,
+                    extra_skill_files=cfg.skill_files,
+                )
+                rr = ralph_mode.run_ralph_loop(
+                    regime_name=cfg.name,
+                    run_dir=run_dir,
+                    proxy_port=cfg.proxy_port,
+                    max_iterations=args.max_iterations,
+                    claude_timeout_per_iter_s=args.claude_timeout,
+                    max_total_wall_seconds=args.max_wall_per_regime,
+                    price_fn=price_call,
+                    stall_iterations=args.stall_iterations,
+                )
+                if args.zip_results:
+                    zip_path = _zip_run_dir(run_dir, base_dir / f"{name}.zip")
+                    print(f"[{name}] zipped -> {zip_path}", flush=True)
+                ralph_results.append(rr)
+                print(
+                    f"[ralph {name}] DONE: terminated={rr.terminated} "
+                    f"{rr.final_pass_count}/{rr.total_stories} stories passing, "
+                    f"{len(rr.iterations)} iters, ${rr.total_cost_usd:.4f}, "
+                    f"{rr.total_wall_seconds:.0f}s",
+                    flush=True,
+                )
+
+            report = ralph_mode.render_ralph_report(ralph_results)
+            report_path = base_dir / "REPORT.md"
+            report_path.write_text(report + "\n")
+            print()
+            print(report)
+            print(f"\nfull report: {report_path}", file=sys.stderr)
+            return 0
 
         for i, name in enumerate(args.regimes):
             cfg = REGIMES[name]

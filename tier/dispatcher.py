@@ -25,6 +25,7 @@ from fastapi import Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from .adapters.anthropic import AnthropicPassthrough, filter_response_headers
+from .adapters.azure_foundry import AzureFoundryAdapter, AzureFoundryError
 from .adapters.openrouter import OpenRouterAdapter, OpenRouterError
 from .classifier import Classifier, Verdict
 from .sse import UsageTap
@@ -46,6 +47,16 @@ class TierConfig:
     temperature: float | None = None
     enforce_json_mode: bool = False
     tools_policy: str = "full"  # "full" | "read_only" | "none"
+    # Per-tier max output token cap. When set, the dispatcher overrides the client's
+    # `max_tokens` so the OSS model has room for long Writes. Claude Code defaults to
+    # ~8192, which truncates multi-thousand-line file writes mid-JSON and produces
+    # the malformed-empty-Write loop seen in the 20260512 bake-off.
+    max_output_tokens: int | None = None
+    # For reasoning models (e.g. Kimi-K2.6 on Foundry). Without this, the model burns
+    # the entire max_tokens budget on hidden `reasoning_content` and returns empty
+    # visible output. "low" caps thinking at ~50-200 tokens which is plenty for an
+    # agentic-loop call. Pass-through to the provider; ignored by non-reasoning models.
+    reasoning_effort: str | None = None  # "low" | "medium" | "high"
 
 
 class Dispatcher:
@@ -58,9 +69,11 @@ class Dispatcher:
         tiers: dict[str, TierConfig],
         max_escalations: int = 2,
         same_tier_retries: int = 1,
+        azure_foundry: "AzureFoundryAdapter | None" = None,
     ) -> None:
         self.anthropic = anthropic
         self.openrouter = openrouter
+        self.azure_foundry = azure_foundry
         self.classifier = classifier
         self.tiers = tiers
         self.max_escalations = max_escalations
@@ -217,6 +230,38 @@ class Dispatcher:
             anthropic_msg = openai_response_to_anthropic(openai_resp)
             return anthropic_msg, openai_resp
 
+        if tier_cfg.provider == "azure_foundry":
+            if not self.azure_foundry:
+                raise RuntimeError(
+                    f"tier '{tier_cfg.name}' is provider=azure_foundry but "
+                    f"AZURE_FOUNDRY_ENDPOINT / AZURE_FOUNDRY_API_KEY is unset"
+                )
+            req_for_oss = self._prepare_oss_request(req_json, tier_cfg)
+            openai_body = anthropic_request_to_openai(req_for_oss)
+            openai_body["model"] = tier_cfg.model
+            if tier_cfg.temperature is not None:
+                openai_body["temperature"] = tier_cfg.temperature
+            if tier_cfg.reasoning_effort:
+                openai_body["reasoning_effort"] = tier_cfg.reasoning_effort
+            with record_call(tier=tier_cfg.name, model=tier_cfg.model) as rec:
+                rec.streamed = is_stream
+                rec.escalations = escalations
+                openai_resp = await self.azure_foundry.chat(openai_body)
+                usage = openai_resp.get("usage", {}) or {}
+                rec.input_tokens = int(usage.get("prompt_tokens", 0) or 0)
+                rec.output_tokens = int(usage.get("completion_tokens", 0) or 0)
+                # Azure's prompt_tokens_details.cached_tokens captures Foundry's
+                # automatic prompt-prefix caching (free on hit, billed-on-miss).
+                cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0)
+                if cached:
+                    rec.extra["azure_cached_tokens"] = int(cached or 0)
+                if openai_resp.get("id"):
+                    rec.extra["azure_response_id"] = openai_resp["id"]
+                if openai_resp.get("model"):
+                    rec.extra["upstream_model"] = openai_resp["model"]
+            anthropic_msg = openai_response_to_anthropic(openai_resp)
+            return anthropic_msg, openai_resp
+
         raise RuntimeError(f"unknown provider: {tier_cfg.provider}")
 
     async def _call_frontier(
@@ -322,15 +367,24 @@ class Dispatcher:
         """Apply tier policy to the request before translation.
 
         Currently:
-          * read_only — strip write tools from the tool list. Classifier promotes write-needing
-            requests off this tier already, so this is belt-and-suspenders.
+          * max_output_tokens — bump the client's `max_tokens` up to the tier's cap so
+            multi-thousand-line file Writes don't get truncated mid-JSON. Claude Code
+            sends max_tokens=8192 by default which breaks Qwen/DeepSeek long-Write.
+          * read_only — strip write tools from the tool list. Classifier promotes
+            write-needing requests off this tier already; belt-and-suspenders.
           * none — drop the tool list entirely.
         """
+        out = dict(req_json)
+
+        if tier_cfg.max_output_tokens is not None:
+            client_cap = int(req_json.get("max_tokens") or 0)
+            if client_cap < tier_cfg.max_output_tokens:
+                out["max_tokens"] = tier_cfg.max_output_tokens
+
         if tier_cfg.tools_policy == "full":
-            return req_json
+            return out
         from .tools.schema_translate import READ_ONLY_TOOLS
 
-        out = dict(req_json)
         if tier_cfg.tools_policy == "none":
             out.pop("tools", None)
             out.pop("tool_choice", None)
@@ -446,6 +500,7 @@ def _sys_exc_info():
 
 _RECOVERABLE_ERRORS: tuple[type[BaseException], ...] = (
     OpenRouterError,
+    AzureFoundryError,
     httpx.HTTPError,
     asyncio.TimeoutError,
 )
@@ -569,5 +624,7 @@ def make_tiers_from_yaml(yaml_obj: dict[str, Any]) -> dict[str, TierConfig]:
             temperature=cfg.get("temperature"),
             enforce_json_mode=bool(cfg.get("enforce_json_mode", False)),
             tools_policy=policy,
+            max_output_tokens=cfg.get("max_output_tokens"),
+            reasoning_effort=cfg.get("reasoning_effort"),
         )
     return out

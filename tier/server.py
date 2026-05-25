@@ -20,6 +20,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response
 
 from .adapters.anthropic import AnthropicPassthrough
+from .adapters.azure_foundry import AzureFoundryAdapter
 from .adapters.openrouter import OpenRouterAdapter
 from .classifier import Classifier
 from .config import Settings, load_settings
@@ -66,6 +67,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if settings.openrouter_api_key:
             openrouter = OpenRouterAdapter(api_key=settings.openrouter_api_key)
 
+        azure_foundry = None
+        if settings.azure_foundry_endpoint and settings.azure_foundry_api_key:
+            azure_foundry = AzureFoundryAdapter(
+                endpoint=settings.azure_foundry_endpoint,
+                api_key=settings.azure_foundry_api_key,
+                api_version=settings.azure_foundry_api_version,
+            )
+
         from .classifier import StuckDetectorConfig
 
         classifier = Classifier(
@@ -78,6 +87,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         dispatcher = Dispatcher(
             anthropic=anthropic,
             openrouter=openrouter,
+            azure_foundry=azure_foundry,
             classifier=classifier,
             tiers=tiers,
             max_escalations=int(escalation.get("max_hops", 2)),
@@ -87,6 +97,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.state.dispatcher = dispatcher
         app.state.anthropic = anthropic  # used by /v1/* passthrough
         app.state.openrouter = openrouter
+        app.state.azure_foundry = azure_foundry
         app.state.settings = settings
         app.state.config = config
 
@@ -95,11 +106,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.state.sink = install_sink(sink_path)
 
         log.info(
-            "tier proxy ready upstream=%s frontier_auth=%s tiers=%s openrouter=%s",
+            "tier proxy ready upstream=%s frontier_auth=%s tiers=%s openrouter=%s azure_foundry=%s",
             settings.anthropic_base_url,
             settings.tier_frontier_auth,
             sorted(tiers.keys()),
             "yes" if openrouter else "no",
+            "yes" if azure_foundry else "no",
         )
         try:
             yield
@@ -107,6 +119,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             await anthropic.aclose()
             if openrouter:
                 await openrouter.aclose()
+            if azure_foundry:
+                await azure_foundry.aclose()
             uninstall_sink()
 
     app = FastAPI(

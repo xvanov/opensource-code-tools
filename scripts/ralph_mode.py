@@ -71,36 +71,49 @@ and understand the codebase better.
 
 If you discover a **reusable pattern** that future iterations should know, add it to the
 `## Codebase Patterns` section at the TOP of progress.txt (create it if it doesn't exist).
-This section should consolidate the most important learnings:
+This section should consolidate the most important learnings observed in THIS codebase.
 
-```
-## Codebase Patterns
-- Example: Use `sql<number>` template for aggregations
-- Example: Always use `IF NOT EXISTS` for migrations
-- Example: Export types from actions.ts for UI components
-```
-
-Only add patterns that are **general and reusable**, not story-specific details.
+The entries you write must be specific facts you have just confirmed about *this*
+project (file names, schema choices, library quirks you hit). Do NOT copy generic
+template examples. If you haven't actually discovered a reusable pattern this
+iteration, leave the section unchanged — empty is fine.
 
 ## Quality Requirements
 
 - ALL commits must pass `./budgeting_app_check.sh` (the project's quality gate).
   The script's default mode is "quick" — it brings up docker compose and confirms the
   backend `/api/health` endpoint responds. Run that mode each iteration.
-- Do NOT commit broken code. If the gate fails, fix the issue or revert your changes
-  before exiting.
+- **Only run quick mode.** Do NOT run `./budgeting_app_check.sh --full` during an
+  iteration. The harness grades full mode at end-of-run; running it mid-iteration
+  wastes the iteration budget and is NOT required for commit.
+- **The moment quick mode passes, COMMIT and STOP.** As soon as you see
+  `quick check passed`, in this exact order:
+    1. Update `prd.json`: set `passes: true` for the story you just implemented.
+    2. APPEND your learnings to `progress.txt` (format above — never skip this).
+    3. `git add -A && git commit -m "feat: <story-id> - <story-title>"`
+    4. End your response.
+  Do NOT keep iterating "to be sure". Do NOT run additional checks. The next
+  ralph iteration will pick up the next story.
+- Do NOT commit broken code. If the quick gate fails, fix the issue or revert
+  your changes before exiting.
+- If you receive a `Wasted call — file unchanged since your last Read` response,
+  do NOT re-issue that Read. The file truly hasn't changed; use the content
+  from your earlier read in this conversation.
 - Keep changes focused and minimal.
 - Follow existing code patterns.
 
 ## Stop Condition
 
-After completing a user story, check if ALL stories have `passes: true`.
+After committing your story:
+1. Read `prd.json` one more time.
+2. Count how many stories have `passes: true`. Compare to the total story count.
+3. ONLY if EVERY single story has `passes: true`, reply with:
+   <promise>COMPLETE</promise>
+4. If even ONE story still has `passes: false`, you MUST NOT emit `COMPLETE`.
+   Just end your response — the next iteration will pick up the next story.
 
-If ALL stories are complete and passing, reply with:
-<promise>COMPLETE</promise>
-
-If there are still stories with `passes: false`, end your response normally (another
-iteration will pick up the next story).
+The harness verifies your claim against `prd.json`. A false COMPLETE is logged
+and ignored; the loop continues anyway. Don't bother claiming early.
 
 ## Important
 
@@ -338,8 +351,8 @@ def run_ralph_iteration(
     *,
     proxy_port: int | None,
     claude_timeout_s: int,
-    loop_threshold: int = 15,
-    loop_check_interval_s: float = 30.0,
+    loop_threshold: int = 8,
+    loop_check_interval_s: float = 15.0,
 ) -> IterationResult:
     """Spawn one `claude -p` invocation in run_dir.  The session's CLAUDE.md drives the
     agent through one iteration.  We capture token usage from the resulting session
@@ -471,7 +484,7 @@ def run_ralph_loop(
     claude_timeout_per_iter_s: int,
     max_total_wall_seconds: int,
     price_fn,  # callback (model, in, out, cr, cw) -> $; pass in scripts/big_bake_off.py's price_call
-    loop_threshold: int = 15,
+    loop_threshold: int = 8,
     stall_iterations: int = 4,
 ) -> RalphRunResult:
     """Drive `claude -p` in a ralph loop until convergence, max-iters, or wall-budget.
@@ -546,11 +559,21 @@ def run_ralph_loop(
             previous_passing = current_passing
             break
 
-        # Termination check #2: explicit promise-complete tag.
+        # Termination check #2: explicit promise-complete tag — but verify against
+        # prd.json. Qwen falsely emits COMPLETE after committing one story; only
+        # honor the promise if the count actually matches.
         if iter_rec.promise_complete:
-            rr.terminated = "promise_complete"
-            previous_passing = current_passing
-            break
+            if iter_rec.stories_passing_after >= rr.total_stories:
+                rr.terminated = "promise_complete"
+                previous_passing = current_passing
+                break
+            print(
+                f"[ralph {regime_name}] WARN: agent emitted <promise>COMPLETE</promise> "
+                f"but only {iter_rec.stories_passing_after}/{rr.total_stories} stories "
+                f"pass — ignoring claim and continuing",
+                flush=True,
+            )
+            iter_rec.promise_complete = False  # don't propagate false claim into report
 
         # Stall detection.
         if not newly_passed:

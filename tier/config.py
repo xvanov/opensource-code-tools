@@ -21,6 +21,11 @@ class Settings(BaseSettings):
     openrouter_api_key: str | None = None
     anthropic_base_url: str = "https://api.anthropic.com"
 
+    # Azure AI Foundry (Model Inference API). Used when a tier sets provider=azure_foundry.
+    azure_foundry_endpoint: str | None = None
+    azure_foundry_api_key: str | None = None
+    azure_foundry_api_version: str = "2024-05-01-preview"
+
     # Frontier auth resolution.
     #   oauth_local — read OAuth bearer from ~/.claude/.credentials.json (subscription)
     #   api_key     — inject ANTHROPIC_API_KEY (REST API billing)

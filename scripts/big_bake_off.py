@@ -61,6 +61,11 @@ PRICING: dict[str, dict[str, float]] = {
     "qwen/qwen3-8b": {"in": 0.05, "out": 0.10, "cache_read": 0.0, "cache_write": 0.0},
     "deepseek/deepseek-v4-pro": {"in": 0.43, "out": 0.87, "cache_read": 0.0, "cache_write": 0.0},
     "deepseek/deepseek-v4-flash": {"in": 0.14, "out": 0.28, "cache_read": 0.0, "cache_write": 0.0},
+    # Azure Foundry returns model id without provider prefix; same model, same price.
+    "deepseek-v4-flash": {"in": 0.14, "out": 0.28, "cache_read": 0.0, "cache_write": 0.0},
+    "deepseek-v4-pro": {"in": 0.43, "out": 0.87, "cache_read": 0.0, "cache_write": 0.0},
+    "kimi-k2-6": {"in": 0.60, "out": 2.50, "cache_read": 0.0, "cache_write": 0.0},
+    "Kimi-K2.6": {"in": 0.60, "out": 2.50, "cache_read": 0.0, "cache_write": 0.0},
     "z-ai/glm-4.7-flash": {"in": 0.06, "out": 0.40, "cache_read": 0.0, "cache_write": 0.0},
 }
 
@@ -205,12 +210,33 @@ def _find_session_log(run_dir: Path) -> Path | None:
 
 
 def _detect_tool_call_loop(session_path: Path, threshold: int) -> str | None:
-    """Detect whether the most recent `threshold` distinct assistant turns all emit the
-    SAME single tool call. This is the failure mode where an OSS model gets stuck
-    re-running the same Bash/grep/etc. that returned nothing useful, with no recovery.
+    """Detect a tool-call loop in the session log. Four patterns trigger:
+
+      (1) Same single tool call repeated `threshold` times in a row.
+          Example (20260511 pure_oss iter 2): 51× identical
+          `Read backend/main.py:175.0:50.0` after "Wasted call" responses.
+
+      (2) Last `threshold` tool-bearing turns drawn from only ≤2 unique tool
+          calls (A/B ping-pong). Example (20260511 pure_oss iter 3): two
+          `docker compose exec` variants alternating with text reasoning.
+
+      (3) Last 3 tool_results are InputValidationError or similar tool_use_error.
+          Example (20260512 pure_oss iter 2): 8 consecutive `Write` calls with
+          missing file_path/content. Catches Qwen's malformed-param failure
+          mode upstream of the loop detector — kills in ~3 turns instead of 8+.
+
+      (4) Last 3 tool_results contain the "Wasted call — file unchanged"
+          system message. Catches the re-Read-after-no-op pattern that
+          drove 20260511 pure_oss iter 2's 51× loop.
+
+    Turns with 0 tool_use blocks are *skipped*, not reset — Qwen often
+    emits pure-text "let me think" turns mid-loop and we don't want those
+    to mask the loop. Turns with >1 tool_use (parallel calls) reset; those
+    indicate forward motion.
 
     Returns a short description of the loop, or None.
     """
+    _FAST_FAIL_N = 3  # consecutive errors or "Wasted call" before kill
     if not session_path.exists():
         return None
     try:
@@ -219,12 +245,33 @@ def _detect_tool_call_loop(session_path: Path, threshold: int) -> str | None:
         return None
     seen_msg_ids: set[str] = set()
     recent: list[tuple[str, str]] = []
+    recent_results: list[tuple[bool, bool]] = []  # (is_error, is_wasted_call) per tool_result
     for line in text.splitlines():
         try:
             d = json.loads(line)
         except json.JSONDecodeError:
             continue
-        if d.get("type") != "assistant":
+        dtype = d.get("type")
+        if dtype == "user":
+            # Track tool_result events for fast-fail detection.
+            msg = d.get("message", {}) or {}
+            content = msg.get("content")
+            if isinstance(content, list):
+                for block in content:
+                    if not isinstance(block, dict) or block.get("type") != "tool_result":
+                        continue
+                    is_err = bool(block.get("is_error"))
+                    body = block.get("content", "")
+                    if isinstance(body, list):
+                        body = " ".join(
+                            b.get("text", "") for b in body if isinstance(b, dict)
+                        )
+                    is_wasted = isinstance(body, str) and "Wasted call" in body
+                    recent_results.append((is_err, is_wasted))
+                    if len(recent_results) > _FAST_FAIL_N:
+                        recent_results.pop(0)
+            continue
+        if dtype != "assistant":
             continue
         msg = d.get("message", {}) or {}
         mid = msg.get("id")
@@ -233,11 +280,12 @@ def _detect_tool_call_loop(session_path: Path, threshold: int) -> str | None:
         seen_msg_ids.add(mid)
         content = msg.get("content")
         if not isinstance(content, list):
-            recent = []
-            continue
+            continue  # skip, don't reset — Qwen reuses msg ids across deltas
         tcs = [b for b in content if isinstance(b, dict) and b.get("type") == "tool_use"]
-        if len(tcs) != 1:
-            recent = []  # break the streak — anything other than a single tool call resets
+        if not tcs:
+            continue  # pure-text turn: skip without resetting
+        if len(tcs) > 1:
+            recent = []  # parallel tool calls: real forward motion, reset streak
             continue
         tc = tcs[0]
         sig = (
@@ -247,9 +295,23 @@ def _detect_tool_call_loop(session_path: Path, threshold: int) -> str | None:
         recent.append(sig)
         if len(recent) > threshold:
             recent.pop(0)
-    if len(recent) >= threshold and all(s == recent[0] for s in recent):
-        name, inp = recent[0]
-        return f"same tool call ({name}) repeated {threshold}+ times in a row: {inp[:160]}"
+    # Fast-fail checks first — they fire on shorter windows than the loop detector.
+    if len(recent_results) >= _FAST_FAIL_N:
+        if all(r[0] for r in recent_results):
+            return f"{_FAST_FAIL_N}+ consecutive tool_use_error responses (likely malformed params)"
+        if all(r[1] for r in recent_results):
+            return f"{_FAST_FAIL_N}+ consecutive 'Wasted call' responses (re-Read loop)"
+    if len(recent) >= threshold:
+        unique = {s for s in recent}
+        if len(unique) == 1:
+            name, inp = recent[0]
+            return f"same tool call ({name}) repeated {threshold}+ times in a row: {inp[:160]}"
+        if len(unique) == 2:
+            names = "/".join(sorted({s[0] for s in unique}))
+            return (
+                f"A/B tool-call alternation ({names}) — last {threshold} tool turns "
+                f"used only 2 unique calls"
+            )
     return None
 
 
@@ -692,6 +754,14 @@ def main() -> int:
         help="Abort a regime's ralph loop if this many consecutive iterations pass with no "
         "new stories marked passes=true (default 4).",
     )
+    parser.add_argument(
+        "--continue-run-dir",
+        default=None,
+        help="Resume a previous ralph run by pointing at an existing <regime> run directory "
+        "(e.g. /home/k/bakeoff/20260514-093614/pure_oss). Skips fresh scaffolding so the "
+        "agent picks up from the existing git history + progress.txt + prd.json state. "
+        "Use with --regimes <name> matching the run dir's leaf. Implies --ralph.",
+    )
     args = parser.parse_args()
 
     if not shutil.which("claude"):
@@ -717,10 +787,26 @@ def main() -> int:
         return 2
     spec_text = spec_path.read_text()
 
-    timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    base_dir = Path(args.base_dir) / timestamp
-    base_dir.mkdir(parents=True, exist_ok=True)
-    print(f"runs in: {base_dir}", flush=True)
+    if args.continue_run_dir:
+        # Continuation mode: reuse the existing run dir as-is.
+        continue_path = Path(args.continue_run_dir).resolve()
+        if not (continue_path / ".git").is_dir():
+            print(f"--continue-run-dir not a git repo: {continue_path}", file=sys.stderr)
+            return 2
+        if continue_path.name not in args.regimes:
+            print(
+                f"--continue-run-dir leaf {continue_path.name!r} must be in --regimes "
+                f"{args.regimes}",
+                file=sys.stderr,
+            )
+            return 2
+        base_dir = continue_path.parent
+        print(f"continuing in: {continue_path} (base={base_dir})", flush=True)
+    else:
+        timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        base_dir = Path(args.base_dir) / timestamp
+        base_dir.mkdir(parents=True, exist_ok=True)
+        print(f"runs in: {base_dir}", flush=True)
 
     # Boot any force-tier proxies that aren't already running.
     transient_proxies: list[subprocess.Popen] = []
@@ -761,21 +847,50 @@ def main() -> int:
         if args.ralph:
             import ralph_mode  # local import to keep single-shot path free of overhead
 
+            def _tear_down_prev_regime(prev_run_dir: Path) -> None:
+                """`docker compose down` the previous regime's stack so the next regime
+                doesn't fight for ports :8000/:8080 (seen in 20260511: frontier_only's
+                iter 1 lost ~3 min cleaning up pure_oss containers)."""
+                compose = prev_run_dir / "docker-compose.yml"
+                if not compose.exists():
+                    return
+                try:
+                    subprocess.run(
+                        ["docker", "compose", "down", "--remove-orphans", "-v"],
+                        cwd=str(prev_run_dir),
+                        timeout=60,
+                        capture_output=True,
+                    )
+                    print(f"[teardown] docker compose down in {prev_run_dir.name}", flush=True)
+                except (subprocess.TimeoutExpired, FileNotFoundError) as e:
+                    print(f"[teardown] WARN: {prev_run_dir.name}: {e}", flush=True)
+
             ralph_results: list[ralph_mode.RalphRunResult] = []
             for i, name in enumerate(args.regimes):
                 cfg = REGIMES[name]
-                archived = _archive_previous_regimes(base_dir, args.regimes, i)
-                for d in archived:
-                    print(f"[setup] archived previous run -> {d}", flush=True)
-                run_dir = ralph_mode.prepare_ralph_run_dir(
-                    base_dir,
-                    regime_name=cfg.name,
-                    spec_md_path=spec_path,
-                    prd_json_path=prd_path,
-                    check_script_path=check_script_path,
-                    fixtures_dir=fixtures_dir,
-                    extra_skill_files=cfg.skill_files,
-                )
+                if args.continue_run_dir:
+                    # Skip teardown, archive, and rescaffold — reuse the existing run dir.
+                    run_dir = Path(args.continue_run_dir).resolve()
+                    print(f"[setup] resuming existing run dir {run_dir}", flush=True)
+                else:
+                    # Tear down the previous regime's containers before archiving.
+                    if i > 0:
+                        prev_name = args.regimes[i - 1]
+                        prev_dir = base_dir / prev_name
+                        if prev_dir.exists():
+                            _tear_down_prev_regime(prev_dir)
+                    archived = _archive_previous_regimes(base_dir, args.regimes, i)
+                    for d in archived:
+                        print(f"[setup] archived previous run -> {d}", flush=True)
+                    run_dir = ralph_mode.prepare_ralph_run_dir(
+                        base_dir,
+                        regime_name=cfg.name,
+                        spec_md_path=spec_path,
+                        prd_json_path=prd_path,
+                        check_script_path=check_script_path,
+                        fixtures_dir=fixtures_dir,
+                        extra_skill_files=cfg.skill_files,
+                    )
                 rr = ralph_mode.run_ralph_loop(
                     regime_name=cfg.name,
                     run_dir=run_dir,
